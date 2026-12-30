@@ -6,13 +6,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strconv"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 )
 
-// runBlockedCalls prints, per day, how many calls could not connect directly. It only reads, so
+// runBlockedCalls prints, per day, how many direct calls there were and how many could not connect. It only reads, so
 // it works next to a running server.
 func runBlockedCalls(args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("blocked-calls", flag.ContinueOnError)
@@ -20,9 +21,12 @@ func runBlockedCalls(args []string, out io.Writer) error {
 	days := flags.Int("days", 30, "how many days back, today included")
 	flags.Usage = func() {
 		fmt.Fprint(out, "Usage: kymessages blocked-calls [-days <n>]\n\n"+
-			"Shows per day (UTC) how many direct calls had people who could not connect with each\n"+
-			"other because a network blocks the direct link, and how many such pairs there were. A\n"+
-			"call server is the remedy. Days without any are left out. No names are stored.\n\n")
+			"Shows per day (UTC, when the call started) in how many direct calls at least two people\n"+
+			"tried to connect, how many of those had people who could not because a network blocks\n"+
+			"the direct link, their share, and how many such pairs there were. A call server is the\n"+
+			"remedy. Days without any are left out. Days counted by an older version, also in part,\n"+
+			"have no share, and neither has a total with such a day: ask for fewer days. No names are\n"+
+			"stored.\n\n")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
@@ -51,12 +55,26 @@ func printBlockedCalls(ctx context.Context, st store.Store, now time.Time, days 
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "%-10s %6s %6s\n", "day", "calls", "pairs")
-	var calls, pairs int64
-	for _, d := range list {
-		fmt.Fprintf(out, "%-10s %6d %6d\n", d.Day, d.Calls, d.Pairs)
-		calls, pairs = calls+d.Calls, pairs+d.Pairs
+	return writeBlockedCalls(out, list)
+}
+
+func writeBlockedCalls(out io.Writer, list []store.BlockedCallsDay) error {
+	fmt.Fprintf(out, "%-10s %7s %7s %7s %7s\n", "day", "calls", "blocked", "share", "pairs")
+	line := func(d store.BlockedCallsDay) error {
+		tried, share := "-", "-"
+		if d.Whole {
+			tried, share = strconv.FormatInt(d.Tried, 10), fmt.Sprintf("%.1f%%", 100*float64(d.Blocked)/float64(d.Tried))
+		}
+		_, err := fmt.Fprintf(out, "%-10s %7s %7d %7s %7d\n", d.Day, tried, d.Blocked, share, d.Pairs)
+		return err
 	}
-	_, err = fmt.Fprintf(out, "%-10s %6d %6d\n", "total", calls, pairs)
-	return err
+	total := store.BlockedCallsDay{Day: "total", Whole: len(list) > 0}
+	for _, d := range list {
+		if err := line(d); err != nil {
+			return err
+		}
+		total.Tried, total.Blocked, total.Pairs = total.Tried+d.Tried, total.Blocked+d.Blocked, total.Pairs+d.Pairs
+		total.Whole = total.Whole && d.Whole
+	}
+	return line(total)
 }

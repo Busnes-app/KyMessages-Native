@@ -886,9 +886,10 @@ func (m *CallManager) handleOwnedFrame(ctx context.Context, user string, frame C
 		m.mu.Lock()
 		target := c.peers[frame.ToPeerID]
 		var to callPeer
+		tried := false
 		if target != nil {
 			to = *target
-			c.noteSignalLocked(user, to.UserID, frame.Kind)
+			tried = c.noteSignalLocked(user, to.UserID, frame.Kind)
 		}
 		m.mu.Unlock()
 		if target == nil || from.PeerID == to.PeerID {
@@ -898,6 +899,9 @@ func (m *CallManager) handleOwnedFrame(ctx context.Context, user string, frame C
 			return
 		}
 		_ = m.hub.PublishUser(ctx, to.UserID, Event{MembershipGen: m.roomMembershipGen(ctx, frame.RoomID), Type: EventCallSignal, RoomID: frame.RoomID, UserID: to.UserID, SessionHash: to.sessionHash, Data: MustMarshalData(CallSignalPayload{CallID: c.session.ID, RoomID: frame.RoomID, FromPeerID: from.PeerID, ToPeerID: to.PeerID, Kind: frame.Kind, Data: frame.Data})})
+		if tried {
+			m.countTriedCall(ctx, c)
+		}
 	case ClientFrameCallICEFailed:
 		// Hosted: with a guest, one member's network never moves everyone's media to the relay
 		// (KM-1); members alone go there end-to-end encrypted.

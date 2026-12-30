@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"slices"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/store"
@@ -59,7 +58,7 @@ func TestBlockedPairsAreCountedOncePerCall(t *testing.T) {
 			report := func(from int, call, to string) {
 				m.HandleClientFrame(ctx, requests[from].UserID, false, ClientFrame{Type: ClientFrameCallLinkFailed, RoomID: room, CallID: call, SessionHash: requests[from].SessionHash, ToPeerID: to})
 			}
-			want := func(calls, pairs int64) {
+			want := func(tried, calls, pairs int64) {
 				t.Helper()
 				days, err := st.Chat().BlockedCalls(ctx, time.Now().Add(-24*time.Hour))
 				if err != nil {
@@ -67,10 +66,10 @@ func TestBlockedPairsAreCountedOncePerCall(t *testing.T) {
 				}
 				var got store.BlockedCallsDay
 				for _, d := range days {
-					got.Calls, got.Pairs = got.Calls+d.Calls, got.Pairs+d.Pairs
+					got.Tried, got.Blocked, got.Pairs = got.Tried+d.Tried, got.Blocked+d.Blocked, got.Pairs+d.Pairs
 				}
-				if got.Calls != calls || got.Pairs != pairs {
-					t.Fatalf("counted %+v, want %d calls and %d pairs", days, calls, pairs)
+				if got.Tried != tried || got.Blocked != calls || got.Pairs != pairs {
+					t.Fatalf("counted %+v, want %d calls, %d blocked and %d pairs", days, tried, calls, pairs)
 				}
 			}
 			call, peers := join()
@@ -78,7 +77,7 @@ func TestBlockedPairsAreCountedOncePerCall(t *testing.T) {
 			report(0, call, "peer_unknown")
 			report(0, call, peers[0]) // itself
 			m.HandleClientFrame(ctx, "somebody", false, ClientFrame{Type: ClientFrameCallLinkFailed, RoomID: room, CallID: call, ToPeerID: peers[1]})
-			want(0, 0)
+			want(0, 0, 0)
 			// Nothing was negotiated, or not by both, or a moment ago.
 			report(0, call, peers[1])
 			m.HandleClientFrame(ctx, requests[0].UserID, false, ClientFrame{Type: ClientFrameCallSignal, RoomID: room, CallID: call, SessionHash: requests[0].SessionHash, ToPeerID: peers[1], Kind: "answer", Data: json.RawMessage(`{}`)})
@@ -90,21 +89,23 @@ func TestBlockedPairsAreCountedOncePerCall(t *testing.T) {
 			report(0, call, peers[1])
 			negotiate(m, room, call, requests[0], requests[1], peers[0], peers[1], blockedAfter-time.Second)
 			report(0, call, peers[1])
-			want(0, 0)
+			want(1, 0, 0) // tried, not blocked
 			negotiate(m, room, call, requests[0], requests[1], peers[0], peers[1], time.Second)
 			report(0, call, peers[1])
 			report(1, call, peers[0])
 			report(0, call, peers[1])
-			want(1, 1)
-			// Another call counts again, up to the day's limit.
-			for i := int64(2); i <= blockedPerDay+2; i++ {
+			want(1, 1, 1)
+			// Another call counts again, however many there are.
+			for i := int64(2); i <= 8; i++ {
 				for _, req := range requests {
 					m.Leave(ctx, room, req.UserID)
 				}
 				call, peers = join()
+				want(i-1, i-1, i-1) // joined only
 				negotiate(m, room, call, requests[1], requests[0], peers[1], peers[0], blockedAfter)
+				want(i, i-1, i-1)
 				report(1, call, peers[0])
-				want(min(i, blockedPerDay), min(i, blockedPerDay))
+				want(i, i, i)
 			}
 		})
 	}
@@ -134,59 +135,48 @@ func TestBlockedPairsOfOneCallAreOneCall(t *testing.T) {
 		m.HandleClientFrame(ctx, "u1", false, ClientFrame{Type: ClientFrameCallLinkFailed, RoomID: room.ID, CallID: call, ToPeerID: to})
 	}
 	days, err := st.Chat().BlockedCalls(ctx, time.Now().Add(-24*time.Hour))
-	if err != nil || len(days) == 0 || !slices.ContainsFunc(days, func(d store.BlockedCallsDay) bool { return d.Calls == 1 && d.Pairs == 2 }) {
+	if err != nil || len(days) == 0 || !slices.ContainsFunc(days, func(d store.BlockedCallsDay) bool { return d.Tried == 1 && d.Blocked == 1 && d.Pairs == 2 }) {
 		t.Fatalf("counted %+v, %v; want one call with two pairs", days, err)
 	}
 }
 
-// The limit holds for each person and each room, and starts again the next day (UTC).
-func TestBlockedPairsPerDay(t *testing.T) {
+// A call that another replica takes over, or that people join again, stays one call.
+func TestATakenOverCallIsCountedOnce(t *testing.T) {
 	t.Parallel()
-	var b blockedToday
-	day := time.Date(2026, 1, 2, 23, 0, 0, 0, time.UTC)
-	for i := range blockedPerDay {
-		if !b.take(day, "room", "a", string(rune('b'+i))) {
-			t.Fatalf("pair %d was not counted", i+1)
+	ctx := context.Background()
+	c := newLimitedCall(t, nil)
+	people := c.people[:2]
+	try := func(m *CallManager) string {
+		t.Helper()
+		var call string
+		var peers []string
+		for _, req := range people {
+			resp, err := m.Join(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			call, peers = resp.CallID, append(peers, resp.PeerID)
 		}
+		negotiate(m, c.room, call, people[0], people[1], peers[0], peers[1], blockedAfter)
+		m.HandleClientFrame(ctx, people[0].UserID, false, ClientFrame{Type: ClientFrameCallLinkFailed, RoomID: c.room, CallID: call, SessionHash: people[0].SessionHash, ToPeerID: peers[1]})
+		return call
 	}
-	for _, ids := range [][]string{{"room", "x", "y"}, {"other", "a", "x"}} {
-		if b.take(day, ids...) {
-			t.Fatalf("%v was counted past the limit", ids)
-		}
+	first := try(c.CallManager)
+	c.CallManager.Leave(ctx, c.room, people[1].UserID)
+	if again := try(c.CallManager); again != first {
+		t.Fatalf("joining again made call %s of %s", again, first)
 	}
-	if !b.take(day, "other", "x", "y") || !b.take(day.Add(2*time.Hour), "room", "a", "b") {
-		t.Fatal("another room and people, or the next day, were not counted")
+	// The next owner knows nothing of what this one counted.
+	c.mu.Lock()
+	delete(c.calls, c.room)
+	c.mu.Unlock()
+	if next := try(c.CallManager); next != first {
+		t.Fatalf("the next owner has call %s, want %s", next, first)
 	}
-}
-
-// Nothing of a day stays in memory once it is over, although nobody reports anything any more.
-func TestBlockedCountsEndWithTheDay(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		m := &CallManager{}
-		take := func() {
-			m.mu.Lock()
-			defer m.mu.Unlock()
-			m.takeBlockedLocked(time.Now(), "room", "a", "b")
-		}
-		counted := func() int {
-			m.mu.Lock()
-			defer m.mu.Unlock()
-			return len(m.blocked.n)
-		}
-		time.Sleep(20 * time.Hour)
-		take()
-		take()
-		time.Sleep(4*time.Hour - time.Second)
-		if got := counted(); got != 3 {
-			t.Fatalf("%d counts left before the day is over, want 3", got)
-		}
-		time.Sleep(time.Second)
-		synctest.Wait()
-		if got := counted(); got != 0 {
-			t.Fatalf("%d counts left after the day", got)
-		}
-	})
+	days, err := c.st.Chat().BlockedCalls(ctx, time.Now().Add(-24*time.Hour))
+	if err != nil || len(days) != 1 || days[0].Tried != 1 || days[0].Blocked != 1 || !days[0].Whole {
+		t.Fatalf("counted %+v, %v; want one call, blocked", days, err)
+	}
 }
 
 // The links of someone who left are forgotten, however they left; the others' stay.

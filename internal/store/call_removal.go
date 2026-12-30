@@ -228,7 +228,7 @@ func (c *chatStore) EndCallSessionRetiringRooms(ctx context.Context, tenantID, c
 			return nil, err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE call_sessions SET ended_at=? WHERE tenant_id=? AND id=? AND ended_at IS NULL`), endedAt, tenantID, callID); err != nil {
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE call_sessions SET ended_at=?,direct_counted=0 WHERE tenant_id=? AND id=? AND ended_at IS NULL`), endedAt, tenantID, callID); err != nil {
 		return nil, err
 	}
 	if err := c.store.endCallRingsTx(ctx, tx, RingCancelled, `call_generation = ?`, callID); err != nil {
@@ -265,7 +265,7 @@ func (c *chatStore) EndOrphanedCallSessions(ctx context.Context) (int64, error) 
 		`call_generation IN (SELECT id FROM call_sessions WHERE ended_at IS NULL)`); err != nil {
 		return 0, err
 	}
-	res, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE call_sessions SET ended_at=? WHERE ended_at IS NULL`), nowMilli())
+	res, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE call_sessions SET ended_at=?,direct_counted=0 WHERE ended_at IS NULL`), nowMilli())
 	if err != nil {
 		return 0, err
 	}

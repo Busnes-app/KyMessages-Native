@@ -169,7 +169,7 @@ The `kymessages` binary accepts:
 - `kymessages deposit` / `export-capsule` / `backup-drill` — seal and test SQLite server capsules
 - `kymessages restore` / `restore-attachments` / `invalidate-grants` / `resume-storage-reports` / `adopt-attachments` — offline disaster recovery ([docs/RESTORE.md](docs/RESTORE.md))
 - `kymessages call-server status|close|prepare|open` — switch a hosted cell to another call server while it runs ([docs/Call_Servers.md](docs/Call_Servers.md))
-- `kymessages blocked-calls [-days <n>]` — per day, how many direct calls and pairs of people could not connect (no names are stored); a call server is the remedy
+- `kymessages blocked-calls [-days <n>]` — per day, how many direct calls people tried, how many of those could not connect and their share, and how many pairs of people that were (no names are stored; days counted by an older version have no share); a call server is the remedy
 - `kymessages forget-call-server -url <URL> | -unrecorded [-earlier-servers-shut-down] [-confirm]` — drop queued call rooms no running LiveKit server can confirm ([docs/Reverse_Proxy_Networking.md](docs/Reverse_Proxy_Networking.md))
 - `kymessages version` — print the server version
 

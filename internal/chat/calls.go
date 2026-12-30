@@ -106,8 +106,8 @@ type activeCall struct {
 
 	held map[string]heldPlace // userID -> their place in a direct call after a lost connection
 
-	pairs   map[[2]string]*directPair // the direct links between people who are here, by their users in order
-	blocked bool                      // a pair of this call was counted (countBlockedPair)
+	pairs map[[2]string]*directPair // the direct links between people who are here, by their users in order
+	tried bool                      // counted as a direct call that two people tried (countTriedCall)
 }
 
 type callPeer struct {
@@ -143,7 +143,6 @@ type CallManager struct {
 	mu        sync.Mutex
 	calls     map[string]*activeCall       // roomID -> call
 	userCalls map[string]map[string]string // userID -> roomID -> peerID
-	blocked   blockedToday                 // what countBlockedPair counted today
 	// unavailableTried is the evictAllUnavailable pass that last tried each room, and
 	// unavailableFailed the rooms whose last attempt failed on their own (call_unavailable.go).
 	// unavailableRoomTimeout, when set, replaces defaultUnavailableRoomTimeout.
@@ -1302,7 +1301,7 @@ func (m *CallManager) handleSignal(ctx context.Context, userID string, frame Cli
 	callID := c.session.ID
 	targetUserID := toPeer.UserID
 	fromPeerID := fromPeer.PeerID
-	c.noteSignalLocked(userID, targetUserID, frame.Kind)
+	tried := c.noteSignalLocked(userID, targetUserID, frame.Kind)
 	m.mu.Unlock()
 
 	ev := Event{
@@ -1319,6 +1318,9 @@ func (m *CallManager) handleSignal(ctx context.Context, userID string, frame Cli
 		}),
 	}
 	m.deliverToUser(ctx, targetUserID, ev)
+	if tried {
+		m.countTriedCall(ctx, c)
+	}
 }
 
 func (m *CallManager) handleMediaUpdate(ctx context.Context, userID string, frame ClientFrame) {
