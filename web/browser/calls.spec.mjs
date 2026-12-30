@@ -27,6 +27,27 @@ async function openRoom(page, name) {
   await expect(page.getByRole('button', { name: 'Verify a device' })).toBeVisible();
 }
 
+const roomLists = /\/api\/v1\/(bootstrap|rooms)$/;
+
+// Everyone in a call. A page trusts the identity it first sees for a colleague, and these accounts
+// share rooms from earlier tests: a page that saw one before its owner replaced it would rightly
+// refuse the new one's call keys. So no page has a room until everyone's identity is set up.
+async function peopleInCall(browserType, browserName, usernames) {
+  const people = [];
+  try {
+    for (const username of usernames) people.push(await person(browserType, browserName, username));
+    for (const { context, askedAbout } of people) {
+      expect(askedAbout.size, 'people whose keys a page asked for before all identities were set up').toBeLessThanOrEqual(1); // its own
+      await context.unroute(roomLists);
+    }
+    return people;
+  } catch (e) {
+    for (const { browser } of people) await browser.close();
+    throw e;
+  }
+}
+
+// Has no rooms until peopleInCall lifts that; the test then reloads the page.
 async function person(browserType, browserName, username) {
   const browser = await browserType.launch(browserName === 'firefox'
     ? { firefoxUserPrefs: { 'media.navigator.streams.fake': true, 'media.navigator.permission.disabled': true, 'media.peerconnection.ice.obfuscate_host_addresses': false } }
@@ -46,6 +67,15 @@ async function person(browserType, browserName, username) {
       return c.captureStream(15);
     };
   });
+  await context.route(roomLists, async (route) => {
+    if (route.request().method() !== 'GET') return route.continue();
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...(await response.json()), rooms: [] } });
+  });
+  const askedAbout = new Set();
+  context.on('request', (r) => {
+    if (r.url().endsWith('/api/v1/keys/query')) for (const id of r.postDataJSON().user_ids) askedAbout.add(id);
+  });
   const page = await context.newPage();
   if (process.env.KY_DEBUG_CALL) page.on('console', (m) => console.log(`[${username}] ${m.type()} ${m.text()}`.slice(0, 400)));
   await login(page, username);
@@ -54,7 +84,7 @@ async function person(browserType, browserName, username) {
     const { user } = await (await fetch('/api/auth/me')).json();
     localStorage.setItem(`kymessages-call-address-told:${user.id}`, '1');
   });
-  return { browser, context, page };
+  return { browser, context, page, askedAbout };
 }
 
 const remoteCamera = '.ky-call-tile:not(.is-screen) video.ky-call-video:not(.is-mirrored)';
@@ -115,8 +145,7 @@ const videoPackets = (page, selector) => page.locator(selector).evaluateAll(asyn
 });
 
 async function call(browserType, browserName, dropKeys, join = 'video', paint = false, blocked = false) {
-  const a = await person(browserType, browserName, 'admin');
-  const b = await person(browserType, browserName, 'callee');
+  const [a, b] = await peopleInCall(browserType, browserName, ['admin', 'callee']);
   try {
     if (paint) await paintCamera(a.context);
     if (blocked) {
@@ -330,11 +359,9 @@ test.describe('end-to-end encrypted calls', () => {
       if (!sfu && process.env.CI) throw new Error('CI runs this with a LiveKit server (KY_BROWSER_LIVEKIT_URL)');
       test.skip(!sfu, 'set KY_BROWSER_LIVEKIT_URL to a livekit-server with the fixture key (server.mjs)');
       test.setTimeout(300_000); // three browsers
-      const people = [];
+      const people = await peopleInCall(playwright[browserName], browserName, ['admin', 'callee', 'third']);
       try {
-        for (const name of ['admin', 'callee', 'third']) {
-          const p = await person(playwright[browserName], browserName, name);
-          people.push(p);
+        for (const p of people) {
           await p.context.addInitScript(() => {
             window.directLinks = [];
             window.RTCPeerConnection = class extends RTCPeerConnection {
@@ -419,12 +446,11 @@ test.describe('end-to-end encrypted calls', () => {
       test.skip(browserName !== 'chromium', 'Chromium has both frame paths');
       const background = Number(process.env.KY_CALL_BACKGROUND_MS ?? 60_000);
       test.setTimeout(420_000 + background);
-      const people = {};
-      for (const name of ['admin', 'callee', 'third']) people[name] = await person(playwright.chromium, browserName, name);
-      const { admin: a, callee: b, third: c } = people;
+      const people = await peopleInCall(playwright.chromium, browserName, ['admin', 'callee', 'third']);
+      const [a, b, c] = people;
       const log = (step) => console.log(`[${path}] ${step}`);
       try {
-        for (const p of Object.values(people)) {
+        for (const p of people) {
           await p.context.addInitScript((legacy) => {
             if (legacy) Object.defineProperty(window, 'RTCRtpScriptTransform', { value: undefined, configurable: true, writable: true });
             window.callPeerConnections = [];
@@ -501,7 +527,7 @@ test.describe('end-to-end encrypted calls', () => {
         const name = `E6 resilience ${path} ${test.info().repeatEachIndex}`;
         const created = await a.page.request.post('/api/v1/rooms', { headers: { 'X-CSRF-Token': csrf }, data: { kind: 'channel', name, member_ids: [id('callee'), id('third')] } });
         expect(created.ok(), await created.text()).toBe(true);
-        for (const p of Object.values(people)) {
+        for (const p of people) {
           await p.page.reload();
           await openRoom(p.page, name);
           await expect(p.page.getByTitle('Connection: Live')).toBeVisible();
@@ -676,7 +702,7 @@ test.describe('end-to-end encrypted calls', () => {
         await inCall(a);
         log(`broken cipher ended the call once ${JSON.stringify(await a.page.evaluate(() => ({ pipes: window.callProbe.pipes, hellos: window.callProbe.hellos })))}`);
       } finally {
-        for (const p of Object.values(people)) await p.browser.close();
+        for (const p of people) await p.browser.close();
       }
     });
   }
