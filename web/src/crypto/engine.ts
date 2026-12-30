@@ -471,6 +471,7 @@ export class CryptoEngine {
   // first listener, so it is still retried.
   private missedTransient = false;
   private readonly backupState = new Set<(full: boolean) => void>();
+  private readonly uploadRefused = new Set<(refused: boolean) => void>();
   private readonly adopted = new Set<() => void>();
   private readonly verdicts = new Set<(e: Rollback | NotVerified) => void>();
   private readonly identity: Identity;
@@ -494,6 +495,7 @@ export class CryptoEngine {
       onRestored: (ids) => { for (const fn of this.listeners) fn(ids); },
       onTransient: () => this.reportTransient(),
       onBackupState: (full) => { for (const fn of this.backupState) fn(full); },
+      onUploadRefused: (refused) => { for (const fn of this.uploadRefused) fn(refused); },
       onAdopted: () => { for (const fn of this.adopted) fn(); },
     });
   }
@@ -577,6 +579,13 @@ export class CryptoEngine {
   onBackupState(fn: (full: boolean) => void): () => void {
     this.backupState.add(fn);
     return () => this.backupState.delete(fn);
+  }
+
+  /** Calls fn after each upload of waiting keys to the backup: whether it was refused for a reason that
+   * is not retried by itself (the keys stay queued). */
+  onUploadRefused(fn: (refused: boolean) => void): () => void {
+    this.uploadRefused.add(fn);
+    return () => this.uploadRefused.delete(fn);
   }
 
   /** Calls fn once this device durably took on the identity (before any backup paging). */
@@ -994,10 +1003,12 @@ export class CryptoEngine {
 
   // --- Identity (identity.ts) ---
 
-  /** Seals queued room sessions to the key backup, after the current locked operation. */
+  /** Seals queued room sessions to the key backup, after the current locked operation. A refusal is
+   * reported by the upload itself (onUploadRefused). */
   private backupSoon(): void {
     setTimeout(() => void this.locked(() => this.identity.flushBackup()).catch((e: unknown) => {
       if (isTransient(e)) this.reportTransient();
+      else this.reportVerdict(e);
     }), 0);
   }
 

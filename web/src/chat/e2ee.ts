@@ -563,6 +563,7 @@ export function startE2EE(userId: string): Promise<CryptoEngine> {
     e.onKeys((sessions) => keysArrived(true, sessions));
     e.onTransient(() => retryLater(retry));
     e.onBackupState((full) => { if (isLive(entry)) for (const fn of backupListeners) fn(full); });
+    e.onUploadRefused((refused) => { if (isLive(entry)) uploadRefused(retry, refused); });
     // Identity notices and live verdicts (Rollback / NotVerified) are wired at start-up, and
     // only the entry in use reaches the UI.
     e.onIdentityChange(() => { if (isLive(entry)) announceIdentity(); });
@@ -900,7 +901,11 @@ interface RetrySession {
   timer?: ReturnType<typeof setTimeout>;
   run?: Promise<void>;
   again: boolean;
+  /** What the page is told: the retries' own state, or a refused upload. */
   state: { pending: boolean; exhausted: boolean };
+  retries: { pending: boolean; exhausted: boolean };
+  /** The last upload to the key backup was refused: shown like retries that ran out until one works. */
+  refused: boolean;
   ended: boolean;
 }
 
@@ -921,7 +926,7 @@ export function onEncryptionPending(fn: () => void): () => void {
 function sessionFor(userId: string): RetrySession {
   if (session?.userId === userId) return session;
   endSession();
-  session = { userId, attempt: 0, again: false, state: idle, ended: false };
+  session = { userId, attempt: 0, again: false, state: idle, retries: idle, refused: false, ended: false };
   return session;
 }
 
@@ -936,8 +941,19 @@ function endSession(): void {
 }
 
 function setRetry(s: RetrySession, pending: boolean, exhausted: boolean): void {
-  if (s.ended || (s.state.pending === pending && s.state.exhausted === exhausted)) return;
-  s.state = { pending, exhausted };
+  s.retries = { pending, exhausted };
+  tellRetry(s);
+}
+
+function uploadRefused(s: RetrySession, refused: boolean): void {
+  s.refused = refused;
+  tellRetry(s);
+}
+
+function tellRetry(s: RetrySession): void {
+  const next = s.refused && !s.retries.pending ? { pending: true, exhausted: true } : s.retries;
+  if (s.ended || (s.state.pending === next.pending && s.state.exhausted === next.exhausted)) return;
+  s.state = next;
   for (const fn of pendingListeners) fn();
 }
 

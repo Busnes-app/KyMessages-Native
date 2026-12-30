@@ -582,6 +582,8 @@ export interface IdentityContext {
   onTransient?(): void;
   /** Called when whether the backup refused sessions changes. */
   onBackupState?(full: boolean): void;
+  /** Called after each upload of waiting keys: whether it was refused for a reason no retry waits for. */
+  onUploadRefused?(refused: boolean): void;
   /** Called once this device stored and listed the identity it took on. */
   onAdopted?(): void;
 }
@@ -1845,7 +1847,10 @@ export class Identity {
    */
   async flushBackup(refused = false): Promise<void> {
     const l = await this.local();
-    if (!l || (await this.ctx.store.get(TAKEN_OFF))) return;
+    if (!l || (await this.ctx.store.get(TAKEN_OFF))) {
+      this.ctx.onUploadRefused?.(false); // the status says so
+      return;
+    }
     let queue = await this.ctx.store.list<string>('bq:');
     if (refused) {
       // A session queued afresh while its refused entry waits is sent once: the refused entry
@@ -1856,13 +1861,22 @@ export class Identity {
       if (twins.length > 0) await this.ctx.store.write([], twins.map(([k]) => k));
       queue = [...queue.filter(([, ik]) => !held.has(ik)), ...waiting];
     }
-    if (queue.length === 0) return;
-    const seeds = await this.seeds(l);
+    if (queue.length === 0) {
+      this.ctx.onUploadRefused?.(false);
+      return;
+    }
     try {
+      const seeds = await this.seeds(l);
       await this.generation(l, true); // once per flush, before anything is uploaded
       await this.flushBatches(l, seeds, queue);
+      this.ctx.onUploadRefused?.(false);
     } catch (e) {
-      if (!(e instanceof TakenOff)) throw e; // the status says so
+      // The identity status says these itself.
+      const said = e instanceof IdentityMoved || e instanceof Rollback;
+      if (said) this.ctx.onUploadRefused?.(false);
+      // The keys stay queued, but nothing tries them again soon. A closing device's abort is no answer.
+      else if (!isTransient(e) && !(e instanceof DOMException && e.name === 'AbortError')) this.ctx.onUploadRefused?.(true);
+      if (!(e instanceof TakenOff)) throw e;
     } finally {
       // What landed is durable even when a later batch failed: the notice follows it.
       await this.backupStateChanged().catch(() => undefined);

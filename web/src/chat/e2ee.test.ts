@@ -953,6 +953,35 @@ describe('Round 4: the retry pipeline over the real key routes', () => {
     expect(server.backups.get('u_alice')?.size).toBe(1);
   }, 60_000);
 
+  it.each([[400, 1], [409, 2]])('says so when the key backup refuses an upload with %i, until one is taken', async (status, tries) => {
+    const server = new FakeKeyServer();
+    server.join('r1', 'u_alice');
+    let refuse = false;
+    let puts = 0;
+    vi.stubGlobal('fetch', vi.fn(httpFake(server, 'u_alice', { fn: (method, path) => {
+      if (method !== 'PUT' || path !== '/api/v1/keys/backup' || !refuse) return undefined;
+      puts++;
+      return json({ error: 'refused' }, status);
+    } })));
+    const stopped = { pending: true, exhausted: true };
+    await startE2EE('u_alice');
+    await (await prepareIdentity()).commit();
+    await identityStatus();
+    refuse = true;
+    await sealRoomMessage('r1', { type: 'text', body: 'refused' });
+    await vi.waitFor(() => expect(encryptionRetry()).toEqual(stopped));
+    expect(puts).toBe(tries); // no retry by itself
+    // By hand while it is still refused: the notice stays.
+    await retryEncryptionNow();
+    expect(puts).toBeGreaterThan(tries);
+    expect(encryptionRetry()).toEqual(stopped);
+    // Another upload that is taken sends the waiting key too, and the notice goes.
+    refuse = false;
+    await identityStatus();
+    await vi.waitFor(() => expect(encryptionRetry()).toEqual({ pending: false, exhausted: false }));
+    expect(server.backups.get('u_alice')?.size).toBe(1);
+  });
+
   it('treats an unreachable or failing key server as unavailability, and a refusal as a verdict', async () => {
     const server = new FakeKeyServer();
     let mailbox: 'offline' | '429' | 'refused' | 'up' = 'up';

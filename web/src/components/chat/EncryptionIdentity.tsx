@@ -528,6 +528,7 @@ export function KeyringLocked({ code, removed }: { code: KeyringLock | 'removed'
 
 function KeyringGate({ keyring, ...props }: IdentityGate & { keyring: Exclude<KeyringStatus, { kind: 'off' }> }) {
   const { gate, refresh } = props;
+  const retry = useEncryptionRetry();
   const [failure, setFailure] = useState('');
   const [busy, setBusy] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -561,8 +562,17 @@ function KeyringGate({ keyring, ...props }: IdentityGate & { keyring: Exclude<Ke
     return () => { live = false; };
   }, [needs, removed, attempt, refresh]);
 
-  if (keyring.kind === 'locked') return <KeyringLocked code={locked && keyring.code === 'no_key' ? 'removed' : keyring.code} removed={removed} />;
-  if (keyring.kind === 'ready' && locked) return <KeyringLocked code="removed" removed={removed} />;
+  if (keyring.kind === 'locked' || (keyring.kind === 'ready' && locked)) {
+    const code = keyring.kind === 'ready' || (locked && keyring.code === 'no_key') ? 'removed' : keyring.code;
+    return (
+      <>
+        <KeyringLocked code={code} removed={removed} />
+        {/* Keys that wait for the backup, or do not fit it, are said here too: they may be only in this browser. */}
+        {holds(gate) && gate.backupFull && <BackupFullBanner />}
+        {retry.pending && <PendingBanner exhausted={retry.exhausted} />}
+      </>
+    );
+  }
   if (putBack) return <PutBack refresh={refresh} />;
   if (ask && (none.quarantined || !failure)) return <NoIdentity {...props} known={none.quarantined} onNew={() => setIsNew(true)} />;
   if (failure) {
@@ -629,12 +639,7 @@ function RecoveryKeyGate(props: IdentityGate) {
             <button type="button" className="btn-secondary" onClick={() => setOpen(true)}>Reset identity</button>
           </div>
         )}
-        {gate.backupFull && (
-          <div className="chat-banner chat-banner-info" role="status">
-            <ShieldAlert size={16} aria-hidden="true" />
-            <span>Your key backup is full. Some messages can only be read where you already use {names.chat}, and may not be readable in a new browser or app. If you sign out here, this session ends or this browser’s data is cleared, you may not be able to read them again.</span>
-          </div>
-        )}
+        {gate.backupFull && <BackupFullBanner />}
         {retry.pending && gate.state !== 'unchecked' && <PendingBanner exhausted={retry.exhausted} />}
         {open && <SetUpEncryption reset onClose={() => setOpen(false)} onDone={done} />}
       </>
@@ -688,7 +693,16 @@ function useEncryptionRetry(): { pending: boolean; exhausted: boolean } {
   return retry;
 }
 
-/** Encryption work (reading keys, the key backup, a restore) waits for a retry. */
+function BackupFullBanner() {
+  return (
+    <div className="chat-banner chat-banner-info" role="status">
+      <ShieldAlert size={16} aria-hidden="true" />
+      <span>Your key backup is full. Some messages can only be read where you already use {names.chat}, and may not be readable in a new browser or app. If you sign out here, this session ends or this browser’s data is cleared, you may not be able to read them again.</span>
+    </div>
+  );
+}
+
+/** Encryption work (reading keys, the key backup, a restore) waits for a retry, or was refused. */
 function PendingBanner({ exhausted }: { exhausted: boolean }) {
   const [busy, setBusy] = useState(false);
   const retry = () => {

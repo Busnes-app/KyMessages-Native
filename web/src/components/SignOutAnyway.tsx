@@ -26,7 +26,7 @@ export function SignOutAnyway({ lost, canSend, onAnswer }: { lost: LostAtSignOut
         )}
         {lost.onlyHere && (
           <p>
-            {lost.onlyHere === 'some' ? 'Some messages can only be read in this browser.' : 'Chat could not check whether some messages can only be read in this browser.'}
+            {lost.onlyHere === 'some' ? 'Some messages may only be readable in this browser.' : 'Chat could not check for messages that may only be readable in this browser.'}
             {' If you sign out, you may not be able to read them again. To keep reading them, stay signed in here.'}
           </p>
         )}

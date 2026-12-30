@@ -210,6 +210,28 @@ describe('hosted gate: the keyring key opens Chat with no prompt (§7 item 1)', 
     expect(create).not.toHaveBeenCalled();
   });
 
+  it('says next to a locked key that keys wait for the backup or do not fit it', async () => {
+    fake.setFakeIdentity({ state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: true });
+    kr.set({ kind: 'locked', code: 'no_key' });
+    render(<Gate />);
+    await screen.findByTestId('keyring-locked');
+    expect(await screen.findByText(/key backup is full/)).toBeTruthy();
+    expect(screen.queryByTestId('encryption-pending')).toBeNull();
+    act(() => fake.setFakePending(true, true));
+    expect(screen.getByTestId('encryption-pending').textContent).toContain('no longer retried by itself');
+    expect(screen.getByTestId('keyring-locked')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry now' }));
+    await waitFor(() => expect(screen.queryByTestId('encryption-pending')).toBeNull());
+  });
+
+  it('says that keys wait next to the notice of a browser taken off the list', async () => {
+    fake.setFakeIdentity({ state: 'unverified', fingerprint: 'f'.repeat(64), quarantined: false, removed: 'r1' });
+    render(<Gate />);
+    await screen.findByTestId('keyring-locked');
+    act(() => fake.setFakePending(true));
+    expect(screen.getByTestId('encryption-pending')).toBeTruthy();
+  });
+
   it('shows nothing, and writes nothing, for a session that owes no key', async () => {
     fake.setFakeIdentity({ state: 'none', quarantined: false });
     const create = vi.spyOn(fake, 'createKeyringIdentity');
