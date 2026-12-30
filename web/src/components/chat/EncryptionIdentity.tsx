@@ -45,6 +45,9 @@ function CopyButton({ text, label = 'Copy' }: { text: string; label?: string }) 
   );
 }
 
+/** Shown wherever a person sets up encryption, until an outside review was done. */
+const NOT_AUDITED = `${names.chat}'s encryption has not been independently audited.`;
+
 /** The first device: shows the recovery key once and uploads the identity only after "saved it". */
 export function SetUpEncryption({ reset = false, onDone, onClose }: { reset?: boolean; onDone: () => void; onClose: () => void }) {
   const [prepared, setPrepared] = useState<{ recoveryKey: string; commit(): Promise<void> }>();
@@ -83,6 +86,7 @@ export function SetUpEncryption({ reset = false, onDone, onClose }: { reset?: bo
             ? 'A new identity replaces the old one. Everyone you share rooms with will see that your identity changed, and history you cannot restore stays unreadable.'
             : `Your messages are end-to-end encrypted. This recovery key is the only way to read them on a new device if you have no other signed-in device. ${names.chat} cannot recover it for you.`}
         </p>
+        <p>{NOT_AUDITED}</p>
         {prepared && !hosted ? (
           <>
             <code className="e2ee-recovery-key" aria-label="Recovery key" data-testid="recovery-key">{prepared.recoveryKey}</code>
@@ -445,7 +449,7 @@ function NoIdentity({ known, onNew, refresh, usedBefore, setUsedBefore }: Omit<I
         <ShieldAlert size={16} aria-hidden="true" />
         <span>
           <strong>Is this your first time using {names.chat}?</strong> If it is, {names.chat} will create the key that keeps your messages
-          private. If you've used {names.chat} before, don't set it up again: a new key can't open your earlier messages.
+          private. If you've used {names.chat} before, don't set it up again: a new key can't open your earlier messages. {NOT_AUDITED}
         </span>
         <button type="button" className="btn-secondary" onClick={onNew}>Yes, set up {names.chat}</button>
         <button type="button" className="btn-secondary" onClick={() => setUsedBefore(true)}>No, I've used it before</button>
