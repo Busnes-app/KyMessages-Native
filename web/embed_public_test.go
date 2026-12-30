@@ -10,6 +10,10 @@ import (
 // A public build serves only the Ky brand.
 func TestPublicBuildServesKy(t *testing.T) { servedBrand(t, "KyMessages", "Krotri") }
 
+func TestPublicBuildServesItsWorker(t *testing.T) {
+	servedWorker(t, "const HOSTED = false;", "const HOSTED = true;")
+}
+
 // The public build keeps its chunked scripts, so it sends no Integrity-Policy.
 func TestPublicBuildSendsNoIntegrityPolicy(t *testing.T) {
 	rec := httptest.NewRecorder()

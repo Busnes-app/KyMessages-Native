@@ -117,7 +117,7 @@ import { AddedSince, type UnsentMessage } from '../crypto/unsent';
 import { CallAudioLayer, CallStage } from '../components/chat/CallStage';
 import { HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
 import { framesSupported, UNSUPPORTED_BROWSER } from '../rtc/callE2EE';
-import { names, workspaceTitle } from '../brand';
+import { names, profile, workspaceTitle } from '../brand';
 import { AppRail, type SuiteApp } from '../components/AppRail';
 import { LegalFooter } from '../components/LegalFooter';
 import { LicenseFooter } from '../components/LicenseFooter';
@@ -2691,7 +2691,7 @@ export const Chat: React.FC<ChatProps> = ({
           pushBusy={pushBusy}
           onTogglePush={() => void handleTogglePush()}
           roomTitles={roomTitles}
-          onToggleRoomTitles={() => {
+          onToggleRoomTitles={profile === 'krotri' ? undefined : () => { // hosted: never named (public/sw.js)
             const next = !roomTitles;
             void setRoomTitlesInNotifications(next).then(() => setRoomTitles(next), () => setBannerError('Could not save the notification setting'));
           }}

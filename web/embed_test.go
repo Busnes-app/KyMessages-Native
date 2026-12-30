@@ -22,3 +22,17 @@ func servedBrand(t *testing.T, want, foreign string) {
 		}
 	}
 }
+
+// servedWorker checks that the build ships its own service worker (web/hostedWorker.ts) and that
+// no cache keeps an older one.
+func servedWorker(t *testing.T, want, foreign string) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/sw.js", nil))
+	if body := rec.Body.String(); !strings.Contains(body, want) || strings.Contains(body, foreign) {
+		t.Errorf("/sw.js: want %q and no %q", want, foreign)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Errorf("/sw.js: Cache-Control = %q, want no-cache", got)
+	}
+}
