@@ -5,7 +5,7 @@ import { CryptoEngine, NotVerified, parseEnvelope, type SealedMessage } from './
 import { FakeKeyServer, TENANT } from './fakeKeyServer';
 import { loadCryptoSync } from './index';
 import { loadPQCFrom, pqc } from '../pqc/index';
-import { unsavedKeys } from './identity';
+import { heldOnlyHere, unsavedKeys } from './identity';
 import type { InboundRecord } from './records';
 import { deleteCryptoStores, openCryptoStore } from './store';
 
@@ -236,9 +236,10 @@ describe('post-quantum room keys (E7)', () => {
     const [[ik, held]] = await store.list<InboundRecord>('in:');
     expect(held).toMatchObject({ verified: true, outside: true, first_index: 0 });
     expect(await store.list('bq:')).toEqual([]);
-    // Nor does anything that is queued some other way, and it is no reason to hold up a sign-out.
+    // Nor does anything that is queued some other way: it does not wait for the backup, it is held only here.
     await store.write([[`bqr:${ik}`, ik]]);
     expect((await unsavedKeys(store)).keys).toBe(false);
+    expect(await heldOnlyHere(store)).toBe(true);
     await bob.finishBackup();
     expect(await store.list('bqr:')).toEqual([]);
     expect(backedUp()).toBe(0);
@@ -250,6 +251,7 @@ describe('post-quantum room keys (E7)', () => {
     expect(lifted).toMatchObject({ verified: true, first_index: 0 });
     expect(lifted.outside).toBeUndefined();
     await vi.waitFor(() => expect(backedUp()).toBe(1));
+    expect(await heldOnlyHere(store)).toBe(false);
 
     // A session taken from a member stays one when they leave and share it once more.
     const late = await reshare('and gone');
