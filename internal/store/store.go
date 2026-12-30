@@ -738,8 +738,9 @@ type ChatStore interface {
 	// otherwise be left without a moderator; "" when none was needed or possible.
 	// Any bots owned by userID in the room are removed atomically in the same transaction.
 	RemoveRoomMember(ctx context.Context, tenantID, roomID, userID string) (string, error)
-	// WithRoomMember runs fn only while userID is a member, serialized with removal.
-	WithRoomMember(ctx context.Context, tenantID, roomID, userID string, fn func() error) error
+	// WithRoomMember runs fn only while userID is a member, serialized with removal. lastSeq is the
+	// room's last message then; none is added before fn returns.
+	WithRoomMember(ctx context.Context, tenantID, roomID, userID string, fn func(lastSeq int64) error) error
 	// RemoveRoomMemberWithBots returns the source room first and any derived meeting second.
 	RemoveRoomMemberWithBots(ctx context.Context, tenantID, roomID, userID string) ([]RoomDeparture, error)
 	// RemoveRoomMemberRetiringCalls is RemoveRoomMemberWithBots for a removal by actorID: in
@@ -904,8 +905,12 @@ type ChatStore interface {
 	CreateMeetingGuest(ctx context.Context, g *MeetingGuest) error
 	CreateMeetingGuestCapped(ctx context.Context, g *MeetingGuest, maxActive int, grantor string) error
 	EnsureChannelMeetingGuest(ctx context.Context, p ChannelMeetingGuestParams) (*ChannelMeetingGuestResult, error)
-	RevokeMeetingGuest(ctx context.Context, tenantID, meetingID, guestKey string) (revokedGuestIDs []string, err error)
-	RevokeAllMeetingGuests(ctx context.Context, tenantID, meetingID string) (revokedKeys []string, revokedGuestIDs []string, err error)
+	// RevokeMeetingGuest, RevokeAllMeetingGuests and CloseMeetingAs change a meeting for actor, who
+	// must still manage it under the room's lock, else ErrNotRoomModerator and nothing changes.
+	RevokeMeetingGuest(ctx context.Context, tenantID, meetingID, guestKey string, actor MeetingActor) (revokedGuestIDs []string, err error)
+	RevokeAllMeetingGuests(ctx context.Context, tenantID, meetingID string, actor MeetingActor) (revokedKeys []string, revokedGuestIDs []string, err error)
 	GetMeetingGuestByTokenHash(ctx context.Context, tokenHash string) (*MeetingGuest, *Meeting, []MeetingWindow, error)
+	// CloseMeeting closes a meeting for KyCalendar, whose signed request names no acting person.
 	CloseMeeting(ctx context.Context, tenantID, meetingID string) (*Meeting, error)
+	CloseMeetingAs(ctx context.Context, tenantID, meetingID string, actor MeetingActor) (*Meeting, error)
 }

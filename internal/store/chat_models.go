@@ -284,6 +284,13 @@ type Meeting struct {
 	UpdatedAt       int64    `json:"updated_at"`
 }
 
+// MeetingActor is the person who changes a meeting, and the room they do it from: the meeting's own
+// room or the channel it belongs to. Their membership and role are those of that room.
+type MeetingActor struct {
+	RoomID string
+	UserID string
+}
+
 // MeetingWindowGrace is how long before and after each window guests are let in.
 const MeetingWindowGrace = 15 * time.Minute
 

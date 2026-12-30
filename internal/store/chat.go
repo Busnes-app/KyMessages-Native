@@ -575,9 +575,9 @@ func (s *SQLStore) requireModeratorTx(ctx context.Context, tx *sql.Tx, tenantID,
 
 // lockRoomWriterTx takes SQLite's writer lock as tx's first statement, so a moderator change
 // that reads the actor's role and then writes cannot be refused (SQLITE_BUSY) by a role change
-// committed in between: that change waits instead.
+// committed in between: that change waits instead. On PostgreSQL it locks the room's row.
 func (s *SQLStore) lockRoomWriterTx(ctx context.Context, tx *sql.Tx, tenantID, roomID string) error {
-	_, err := tx.ExecContext(ctx, `UPDATE rooms SET id = id WHERE tenant_id = ? AND id = ?`, tenantID, roomID)
+	_, err := tx.ExecContext(ctx, s.rebind(`UPDATE rooms SET id = id WHERE tenant_id = ? AND id = ?`), tenantID, roomID)
 	return err
 }
 
@@ -597,23 +597,28 @@ func (s *SQLStore) holdRoomTx(ctx context.Context, tx *sql.Tx, tenantID, roomID 
 }
 
 // WithRoomMember runs fn while userID is a member of roomID and the room's lock is held, so a
-// concurrent removal waits for fn or is seen by it. fn must not use the database.
-func (c *chatStore) WithRoomMember(ctx context.Context, tenantID, roomID, userID string, fn func() error) error {
+// concurrent removal or new message waits for fn or is seen by it: lastSeq, read under that lock,
+// is still the room's last message when fn returns. fn must not use the database.
+func (c *chatStore) WithRoomMember(ctx context.Context, tenantID, roomID, userID string, fn func(lastSeq int64) error) error {
 	tenantID = normalizeTenant(tenantID)
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if c.store.driver == "postgres" {
-		if _, err := tx.ExecContext(ctx, `SELECT 1 FROM rooms WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE`, tenantID, roomID); err != nil {
-			return err
-		}
+	// A write as the first statement: the room's row lock on PostgreSQL, the writer lock on SQLite.
+	var lastSeq int64
+	err = tx.QueryRowContext(ctx, c.store.rebind(`UPDATE rooms SET id = id WHERE tenant_id = ? AND id = ? RETURNING last_seq`), tenantID, roomID).Scan(&lastSeq)
+	if errorsIs(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
 	}
 	if err := c.store.requireMemberTx(ctx, tx, tenantID, roomID, userID); err != nil {
 		return err
 	}
-	if err := fn(); err != nil {
+	if err := fn(lastSeq); err != nil {
 		return err
 	}
 	return tx.Commit()

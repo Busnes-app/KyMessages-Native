@@ -1069,9 +1069,54 @@ func (c *chatStore) EnsureChannelMeetingGuest(ctx context.Context, p ChannelMeet
 	return res, nil
 }
 
+// lockMeetingForTx locks the rooms of a change to meetingID by actor, before anything of the meeting,
+// and fails with ErrNotRoomModerator unless actor still manages it then: an active person, not a
+// bot, currently a member of actor.RoomID (the meeting's room or its channel), who owns or
+// administers that room, is an account admin, or organizes the meeting (the API's
+// canManageRoomMeeting). It returns the meeting's room. The channel is locked before the meeting's
+// room and both before the actor's users row, which PostgreSQL holds FOR SHARE until commit, in the
+// order of requireModeratorTx and removeRoomMemberWithBots. It is tx's first statement, so SQLite
+// has the writer lock before it reads the role.
+func (c *chatStore) lockMeetingForTx(ctx context.Context, tx *sql.Tx, tenantID, meetingID string, actor MeetingActor) (string, error) {
+	if actor.UserID == "" || actor.RoomID == "" {
+		return "", ErrNotRoomModerator
+	}
+	if err := c.store.lockRoomWriterTx(ctx, tx, tenantID, actor.RoomID); err != nil {
+		return "", err
+	}
+	var roomID string
+	err := tx.QueryRowContext(ctx, c.store.rebind(`UPDATE rooms SET id = id WHERE tenant_id = ?
+		AND id = (SELECT room_id FROM meetings WHERE tenant_id = ? AND id = ?) RETURNING id`),
+		tenantID, tenantID, meetingID).Scan(&roomID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	lock := ""
+	if c.store.driver == "postgres" {
+		lock = ` FOR SHARE OF u`
+	}
+	var one int
+	err = tx.QueryRowContext(ctx, c.store.rebind(`
+		SELECT 1 FROM room_members rm JOIN users u ON u.id = rm.user_id
+		JOIN meetings m ON m.tenant_id = rm.tenant_id AND m.id = ? AND m.room_id = ?
+			AND (m.room_id = rm.room_id OR m.source_room_id = rm.room_id)
+		WHERE rm.tenant_id = ? AND rm.room_id = ? AND rm.user_id = ? AND u.status = 'active' AND u.role <> 'bot'
+		AND (u.role = 'admin' OR rm.role IN (?, ?) OR m.organizer_sub = u.id
+			OR (u.sso_subject <> '' AND m.organizer_sub = u.sso_subject))
+		AND `+currentMemberSQL("rm")+lock),
+		meetingID, roomID, tenantID, actor.RoomID, actor.UserID, RoomRoleOwner, RoomRoleAdmin).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotRoomModerator
+	}
+	return roomID, err
+}
+
 // RevokeMeetingGuest revokes one guest link by guestKey, removes any shared guest sessions
 // for it, and queues call seat cleanup for those guests in multi mode.
-func (c *chatStore) RevokeMeetingGuest(ctx context.Context, tenantID, meetingID, guestKey string) ([]string, error) {
+func (c *chatStore) RevokeMeetingGuest(ctx context.Context, tenantID, meetingID, guestKey string, actor MeetingActor) ([]string, error) {
 	tenantID = normalizeTenant(tenantID)
 	now := nowMilli()
 	tx, err := c.store.db.BeginTx(ctx, nil)
@@ -1079,6 +1124,10 @@ func (c *chatStore) RevokeMeetingGuest(ctx context.Context, tenantID, meetingID,
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	roomID, err := c.lockMeetingForTx(ctx, tx, tenantID, meetingID, actor)
+	if err != nil {
+		return nil, err
+	}
 	var existingID string
 	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT id FROM meeting_guests WHERE tenant_id = ? AND meeting_id = ? AND guest_key = ?`), tenantID, meetingID, guestKey).Scan(&existingID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1089,7 +1138,7 @@ func (c *chatStore) RevokeMeetingGuest(ctx context.Context, tenantID, meetingID,
 	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE meeting_guests SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?`), now, existingID); err != nil {
 		return nil, err
 	}
-	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE rooms SET membership_gen = membership_gen + 1 WHERE tenant_id = ? AND id = (SELECT room_id FROM meetings WHERE tenant_id = ? AND id = ?)`), tenantID, tenantID, meetingID); err != nil {
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE rooms SET membership_gen = membership_gen + 1 WHERE tenant_id = ? AND id = ?`), tenantID, roomID); err != nil {
 		return nil, err
 	}
 	var revokedGuestIDs []string
@@ -1123,7 +1172,7 @@ func (c *chatStore) RevokeMeetingGuest(ctx context.Context, tenantID, meetingID,
 
 // RevokeAllMeetingGuests revokes every active guest link for meetingID, removing any shared
 // guest sessions and queueing call seat cleanup in multi mode.
-func (c *chatStore) RevokeAllMeetingGuests(ctx context.Context, tenantID, meetingID string) ([]string, []string, error) {
+func (c *chatStore) RevokeAllMeetingGuests(ctx context.Context, tenantID, meetingID string, actor MeetingActor) ([]string, []string, error) {
 	tenantID = normalizeTenant(tenantID)
 	now := nowMilli()
 	tx, err := c.store.db.BeginTx(ctx, nil)
@@ -1131,11 +1180,8 @@ func (c *chatStore) RevokeAllMeetingGuests(ctx context.Context, tenantID, meetin
 		return nil, nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	var roomID string
-	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT room_id FROM meetings WHERE tenant_id = ? AND id = ?`), tenantID, meetingID).Scan(&roomID); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil, ErrNotFound
-		}
+	roomID, err := c.lockMeetingForTx(ctx, tx, tenantID, meetingID, actor)
+	if err != nil {
 		return nil, nil, err
 	}
 	kRows, err := tx.QueryContext(ctx, c.store.rebind(`UPDATE meeting_guests SET revoked_at = ? WHERE tenant_id = ? AND meeting_id = ? AND revoked_at IS NULL RETURNING guest_key`), now, tenantID, meetingID)
@@ -1251,6 +1297,14 @@ func (c *chatStore) endRoomCallsTx(ctx context.Context, tx *sql.Tx, now int64, t
 }
 
 func (c *chatStore) CloseMeeting(ctx context.Context, tenantID, meetingID string) (*Meeting, error) {
+	return c.closeMeeting(ctx, tenantID, meetingID, nil)
+}
+
+func (c *chatStore) CloseMeetingAs(ctx context.Context, tenantID, meetingID string, actor MeetingActor) (*Meeting, error) {
+	return c.closeMeeting(ctx, tenantID, meetingID, &actor)
+}
+
+func (c *chatStore) closeMeeting(ctx context.Context, tenantID, meetingID string, actor *MeetingActor) (*Meeting, error) {
 	tenantID = normalizeTenant(tenantID)
 	now := nowMilli()
 
@@ -1261,7 +1315,11 @@ func (c *chatStore) CloseMeeting(ctx context.Context, tenantID, meetingID string
 	defer func() { _ = tx.Rollback() }()
 	// The room before its meeting, as an erasure locks them, and as the first statement: it takes
 	// SQLite's writer before the read below and serializes repeat closures.
-	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE rooms SET id = id WHERE tenant_id = ? AND id = (SELECT room_id FROM meetings WHERE tenant_id = ? AND id = ?)`), tenantID, tenantID, meetingID); err != nil {
+	if actor != nil {
+		if _, err := c.lockMeetingForTx(ctx, tx, tenantID, meetingID, *actor); err != nil {
+			return nil, err
+		}
+	} else if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE rooms SET id = id WHERE tenant_id = ? AND id = (SELECT room_id FROM meetings WHERE tenant_id = ? AND id = ?)`), tenantID, tenantID, meetingID); err != nil {
 		return nil, err
 	}
 

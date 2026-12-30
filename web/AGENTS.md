@@ -212,7 +212,8 @@ Owns user interface components, service worker caching, PWA installation manifes
   `components/chat/EncryptionIdentity.tsx` holds the screens: a non-blocking banner (with an
   error state and Retry) opens verify-this-device (the joiner confirms the comparison
   code before taking keys) or, with no identity on the server (`NoIdentity`, both gates), asks
-  whether the user uses Chat for the first time: only "Yes" opens setup, and a browser that held an
+  whether the user uses Chat for the first time (question and setup dialog both say `NOT_AUDITED`,
+  until an outside review is done): only "Yes" opens setup, and a browser that held an
   identity is not asked but told, and a failed attempt asks again. That question covers the page
   (`Chat.tsx` `cover`, `useFirstTimeCover`), since nobody can write to the person before it is answered:
   the page behind is hidden and `isActive` false (`readToNewest` marks nothing read, the `#room=` hash is cleared so that the service worker notifies), Settings and Sign out stay, a
