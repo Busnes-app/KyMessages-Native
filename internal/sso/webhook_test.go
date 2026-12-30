@@ -317,6 +317,111 @@ func TestDirectoryWebhookEventsStaySpentAcrossRevisionReset(t *testing.T) {
 	}
 }
 
+// Within its time a repeat is recognised by its ID, also across a -1 reset. Afterwards the order
+// record alone still keeps an old message from bringing a removed person back, in each organisation.
+func TestDirectoryMessagesAfterTheCleanUp(t *testing.T) {
+	t.Parallel()
+	d := newDirectory(t)
+	d.client.SetTenancy(config.TenancyConfig{Mode: config.TenancyMulti, StaffOrgID: "00000000-0000-4000-8000-000000000009"})
+	ctx := context.Background()
+	inOrg := func(org, subject string, active bool, revision int64) []byte {
+		var m map[string]any
+		if revision > 0 {
+			revision += 1_800_000_000_000 // KyIdentity's revisions are times in milliseconds
+		}
+		_ = json.Unmarshal(scimUser(subject, "user", active, revision), &m)
+		m["org_id"] = org
+		body, _ := json.Marshal(m)
+		return body
+	}
+	repeat := func(id, kind string, body []byte) {
+		t.Helper()
+		if err := d.sendID(id, kind, body); err != nil {
+			t.Fatalf("a repeat must still be acknowledged: %v", err)
+		}
+	}
+	people := []struct{ org, removed, back string }{
+		{"00000000-0000-4000-8000-000000000001", "kid-ada", "kid-ben"},
+		{"00000000-0000-4000-8000-000000000002", "kid-cleo", "kid-dan"},
+	}
+	const keep = 1000
+	sweep := func(now int64) {
+		t.Helper()
+		if _, err := d.st.SuiteReplay().SweepDirectoryEvents(ctx, now, keep); err != nil {
+			t.Fatal(err)
+		}
+		d.restart()
+		d.client.SetTenancy(config.TenancyConfig{Mode: config.TenancyMulti, StaffOrgID: "00000000-0000-4000-8000-000000000009"})
+	}
+	active := func(subject string) bool {
+		u := d.user(subject)
+		return u != nil && u.Status == "active"
+	}
+	created, late, before, restored := map[string]string{}, map[string]string{}, map[string]string{}, map[string]string{}
+	for _, p := range people {
+		if _, err := d.st.Chat().EnsureTenant(ctx, p.org); err != nil {
+			t.Fatal(err)
+		}
+		created[p.org], late[p.org], before[p.org], restored[p.org] = uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
+		d.must("user.created", inOrg(p.org, p.back, true, 1))
+	}
+	sweep(0) // what is there by now stays
+	for _, p := range people {
+		repeat(created[p.org], "user.created", inOrg(p.org, p.removed, true, 1))
+		if !active(p.removed) {
+			t.Fatal("no account was created")
+		}
+		d.must("user.deleted", inOrg(p.org, p.removed, false, 3))
+		repeat(late[p.org], "user.updated", inOrg(p.org, p.removed, true, 2))
+	}
+	check := func(when string) {
+		t.Helper()
+		for _, p := range people {
+			repeat(created[p.org], "user.created", inOrg(p.org, p.removed, true, 1))
+			repeat(uuid.NewString(), "user.updated", inOrg(p.org, p.removed, true, 2))
+			if d.user(p.removed) != nil {
+				t.Fatalf("%s: an old message brought %s back", when, p.removed)
+			}
+		}
+	}
+	sweep(1)
+	sweep(keep)
+	for _, p := range people {
+		// Within its time the ID alone refuses a repeat, whatever it says.
+		repeat(late[p.org], "user.created", inOrg(p.org, p.removed, true, 4))
+	}
+	check("within the time")
+	sweep(keep + 1)
+	check("after the clean-up")
+
+	// A -1 always applies and lowers the revision: only their IDs stop it and what came before it.
+	for _, p := range people {
+		repeat(before[p.org], "user.updated", inOrg(p.org, p.back, false, 5))
+		repeat(restored[p.org], "user.updated", inOrg(p.org, p.back, true, -1))
+	}
+	for _, now := range []int64{2 * keep, 20 * keep} {
+		sweep(now)
+		for _, p := range people {
+			repeat(before[p.org], "user.updated", inOrg(p.org, p.back, false, 5))
+			if !active(p.back) {
+				t.Fatalf("at %d: a message from before the restore applied again", now)
+			}
+		}
+	}
+	for _, p := range people {
+		d.must("user.updated", inOrg(p.org, p.back, false, 2))
+		repeat(restored[p.org], "user.updated", inOrg(p.org, p.back, true, -1))
+		if active(p.back) {
+			t.Fatal("a restore's message applied again")
+		}
+		// Its ID is gone, so a newer revision decides.
+		repeat(late[p.org], "user.created", inOrg(p.org, p.removed, true, 4))
+		if !active(p.removed) {
+			t.Fatal("an ID was still there after the clean-up")
+		}
+	}
+}
+
 // named is scimUser with a userName other than the subject.
 func named(subject, userName, role string, revision int64) []byte {
 	var m map[string]any

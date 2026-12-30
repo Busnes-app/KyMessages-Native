@@ -390,6 +390,9 @@ type SuiteReplayStore interface {
 	Forget(ctx context.Context, eventID string) error
 	// Prune removes expired replay rows whose expires_at <= beforeUnix.
 	Prune(ctx context.Context, beforeUnix int64) error
+	// SweepDirectoryEvents forgets directory event IDs keepSeconds after it first saw them, except
+	// those from up to the sender's last restore or the first sweep. more says that a batch was full.
+	SweepDirectoryEvents(ctx context.Context, nowUnix, keepSeconds int64) (more bool, err error)
 }
 
 // DirectoryEvent identifies one signed directory delivery: the sender's event ID and the
@@ -446,7 +449,8 @@ type UserStore interface {
 	// or status, deletes the user's grants in the same transaction; it reports whether it did.
 	UpdateProfileRevokingGrants(ctx context.Context, u *User) (bool, error)
 	// Directory updates are ordered per SSO provider and subject by a record that outlives
-	// the user. Each event ID is used once, whether or not it applied; an event applies only
+	// the user. Each event ID is used once, whether or not it applied, until
+	// SuiteReplayStore.SweepDirectoryEvents forgets it; an event applies only
 	// when its revision is newer than the last applied one or is -1 (the sender's
 	// post-restore resend), atomically with its write, and reports whether it applied.
 	ApplyDirectoryProfile(ctx context.Context, u *User, ev DirectoryEvent) (applied, revoked bool, err error)
