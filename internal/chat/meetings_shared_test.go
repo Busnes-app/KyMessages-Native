@@ -468,11 +468,11 @@ func ageSharedPresence(t *testing.T, cfg config.DatabaseConfig, id string) {
 // setSharedPresence sets a guest's stored seen_at to a SQL expression.
 func setSharedPresence(t *testing.T, cfg config.DatabaseConfig, id, seenAt string) {
 	t.Helper()
-	driver, ph := "sqlite", "?"
+	driver, dsn, ph := "sqlite", cfg.DSN+"?_pragma=busy_timeout(5000)", "?" // the server may be writing
 	if cfg.Driver == "postgres" {
-		driver, ph = "pgx", "$1"
+		driver, dsn, ph = "pgx", cfg.DSN, "$1"
 	}
-	db, err := sql.Open(driver, cfg.DSN)
+	db, err := sql.Open(driver, dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
