@@ -155,7 +155,7 @@ export interface PairingJoin {
   cancel(): Promise<void>;
 }
 
-type SignedDevice = { device_id: string; curve25519: string; ed25519: string; master_signature?: unknown; xwing_key?: unknown };
+export type SignedDevice = { device_id: string; curve25519: string; ed25519: string; master_signature?: unknown; xwing_key?: unknown };
 
 /** A colleague's trusted master key and the devices on its newest device list. */
 export interface TrustedMaster {
@@ -1108,6 +1108,11 @@ export class Identity {
         this.notify();
       }
     });
+  }
+
+  /** Whether a change of userId's identity waits for the user to accept it. */
+  async changeOpen(userId: string): Promise<boolean> {
+    return (await this.ctx.store.get(changeKey(userId))) !== undefined;
   }
 
   // --- This device's state ---

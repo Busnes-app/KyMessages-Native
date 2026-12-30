@@ -1,0 +1,3 @@
+Changed
+
+- **Web: your key backup now also keeps message keys in two more cases.** The first is when the sender left the room before you opened Chat: their key is saved once you have opened one of their messages in that room. The second is when you accept a colleague's changed identity after their messages arrived: Chat then checks the keys it holds from them again and saves those that belong to the identity you accepted. You can read these messages in a new browser after you restore your key backup. Messages kept in the second case are marked as restored and not checked, and they never replace a newer version of an edited message that Chat could check.

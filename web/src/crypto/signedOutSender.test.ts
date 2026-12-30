@@ -312,7 +312,6 @@ describe('stays out of the key backup', () => {
       m.device_list = { epoch, device_ids: ids, signature: pqc.signDeviceList(seed(), TENANT, 'u_alice', m.version, epoch, ids) };
     }],
     ['when the server shows no device list', () => { delete server.masters.get('u_alice')!.device_list; }],
-    ['when the sender left the room', () => server.leave('r', 'u_alice')],
   ])('%s', async (_, change) => {
     await bob.e.verifiedDevices(['u_alice']); // Bob knows Alice's identity
     first = structuredClone(list());

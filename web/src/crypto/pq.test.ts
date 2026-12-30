@@ -214,7 +214,7 @@ describe('post-quantum room keys (E7)', () => {
     expect(await read(bob, m)).toBe('sent before leaving');
   });
 
-  it('keeps a key whose sender is not in the room out of the key backup, until they send it as a member', async () => {
+  it('keeps a key whose sender is not in the room out of the key backup, until they are seen to be a member', async () => {
     const server = new FakeKeyServer();
     const { e: alice, store: aliceStore } = await person(server, 'u_alice');
     const { e: bob, store: bobStore } = await person(server, 'u_bob');
@@ -230,9 +230,9 @@ describe('post-quantum room keys (E7)', () => {
       s.close();
       return post('r', alice, await alice.encrypt('r', { type: 'text', body }));
     };
-    const m = post('r', alice, await alice.encrypt('r', { type: 'text', body: 'sent before leaving' }));
+    await alice.encrypt('r', { type: 'text', body: 'sent before leaving' });
     server.leave('r', 'u_alice');
-    expect(await read(bob, m)).toBe('sent before leaving');
+    await bob.receive(); // the message itself is not opened: that would show them to be a member (heldKeys.test.ts)
     const [[ik, held]] = await store.list<InboundRecord>('in:');
     expect(held).toMatchObject({ verified: true, outside: true, first_index: 0 });
     expect(await store.list('bq:')).toEqual([]);

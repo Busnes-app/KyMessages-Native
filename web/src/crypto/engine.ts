@@ -14,7 +14,7 @@
 // State lives in a CryptoStore and is re-read inside a lock for every operation, so several tabs
 // of one user can share a device without overwriting each other's ratchets.
 import { Account, GroupSession, InboundGroupSession, Session, verifyEd25519 } from './index';
-import { appended, BOT_COUNT_MAX, COUNT_STEP_MAX, FORMER, Identity, Rollback, signableCount, validBotList, type BotDeviceList, type TrustedMaster, type IdentityChange, type IdentityServer, type IdentityStatus, type KeyringWrapSecrets, type MasterKeyRecord, type PairingJoin, type PairingOffer } from './identity';
+import { appended, BOT_COUNT_MAX, COUNT_STEP_MAX, FORMER, Identity, Rollback, signableCount, validBotList, type BotDeviceList, type SignedDevice, type TrustedMaster, type IdentityChange, type IdentityServer, type IdentityStatus, type KeyringWrapSecrets, type MasterKeyRecord, type PairingJoin, type PairingOffer } from './identity';
 import { names } from '../brand';
 import { pqc, type BotDevice, type CallKeyRef, type Hybrid, type RoomKeyRef } from '../pqc/index';
 import { backupCoverKey, backupQueueKey, IdentityMoved, inboundKey, isObj, isStr, isTransient, OLDER, parseJSON, placeKey, REPLAY, revisionKey, seenKey, standing, Transient, versionAfter, worthBackup, versionOf, type InboundRecord, type RevisionRecord } from './records';
@@ -183,8 +183,10 @@ export type Opened =
    * for; false for one from an unverified device or restored from the key backup.
    * proven: whether it counts as the newest version shown (from such a device, or from the
    * backup unless it was put there as only vouched: InboundRecord.vouched). */
-  /** version: which one of an edited message this is; its hash is "" for number 0. */
-  | { state: 'decrypted'; inner: RoomInner; authenticated: boolean; restored: boolean; proven: boolean; version: RevisionRecord }
+  /** version: which one of an edited message this is; its hash is "" for number 0.
+   * outside: the stored key that opened it, if that is kept out of the key backup because its
+   * sender was not in the room as it arrived (InboundRecord.outside). */
+  | { state: 'decrypted'; inner: RoomInner; authenticated: boolean; restored: boolean; proven: boolean; version: RevisionRecord; outside?: string }
   | { state: 'waiting'; sessionId: string }
   | { state: 'failed'; reason: string };
 
@@ -362,7 +364,16 @@ export class IdentityConflict extends Error {
 }
 
 /** People's accepted identities, by user ID (verifiedDevices). */
-type Identities = Map<string, { master: TrustedMaster; listed: ReadonlySet<string>; tenantId: string }>;
+type AcceptedIdentity = { master: TrustedMaster; listed: ReadonlySet<string>; tenantId: string };
+type Identities = Map<string, AcceptedIdentity>;
+
+/** `held:` user, device and curve25519 key: that device's keys with its owner's signature, as they came
+ * with the mail, kept while a change of their identity is open. Mail is gone once read, and the
+ * signature is what shows after the acceptance whose device it was (recheckHeld). */
+const HELD = 'held:';
+/** `recheck:` user: their identity change was accepted here, and their held keys are to be checked. */
+const RECHECK = 'recheck:';
+const recheckKey = (userId: string) => RECHECK + userId;
 
 export class DeviceChanged extends Error {
   constructor() { super('This browser device was replaced'); }
@@ -430,7 +441,8 @@ export async function openStored(store: Pick<CryptoStore, 'get' | 'putIfAbsent' 
     });
     if (late) return { state: 'failed', reason: late };
   }
-  return { state: 'decrypted', inner, authenticated: via.verified === true && !via.from_backup, restored: via.from_backup === true, proven, version };
+  return { state: 'decrypted', inner, authenticated: via.verified === true && !via.from_backup, restored: via.from_backup === true, proven, version,
+    ...(via.outside ? { outside: (via === rec ? inboundKey : backupCoverKey)(env.sender_key, env.session_id) } : {}) };
 }
 
 /** Whether a version of the message was shown that an unencrypted copy cannot replace. */
@@ -484,6 +496,8 @@ export class CryptoEngine {
   private readonly saving = new Map<string, Promise<void>>();
   /** Ends every wait for `saving`; shared until an upload ends. */
   private saveLimit: Promise<void> | undefined;
+  /** Colleagues whose held keys were checked since the page opened (recheckHeld). */
+  private readonly rechecked = new Set<string>();
   private readonly verdicts = new Set<(e: Rollback | NotVerified) => void>();
   private readonly identity: Identity;
   /** Messages whose send is not confirmed yet, kept in this device's store. */
@@ -1195,7 +1209,73 @@ export class CryptoEngine {
   /** Accepts exactly the change shown (previous to fingerprint), or nothing. */
   async acceptIdentity(userId: string, previous: string, fingerprint: string): Promise<void> {
     await this.locked(() => this.requireListed());
-    return this.identity.acceptChange(userId, previous, fingerprint);
+    // Noted first, so that a page closed right after still checks the held keys at the next start.
+    await this.store.write([[recheckKey(userId), true]]);
+    await this.identity.acceptChange(userId, previous, fingerprint);
+    this.rechecked.delete(userId);
+    await this.recheckHeld();
+  }
+
+  /**
+   * Checks the held keys of colleagues whose identity change is settled by now, accepted here or on
+   * another of the user's devices, against the identity accepted. One from a device that identity
+   * vouches for, or did until it signed out (signedOut), goes to the key backup, marked `vouched`: it
+   * never authenticates. It is tried once a colleague while the page is open; one the server shows no
+   * newest list for is tried again at the next start. A failure is no failure of the caller's.
+   */
+  private async recheckHeld(): Promise<void> {
+    try {
+      // Asked without the lock first: mail does not wait for an upload when there is nothing to check.
+      if ((await this.toRecheck()).users.length === 0) return;
+      const sessions = await this.locked(async () => {
+        const { users, kept } = await this.toRecheck();
+        if (users.length === 0) return [];
+        const identities: Identities = new Map();
+        const trusted = await this.trustedSenders(users, identities);
+        const backed = (r: InboundRecord | undefined): r is InboundRecord => {
+          const accepted = r && standing(r) === 0 ? identities.get(r.sender_user) : undefined;
+          if (!r || !accepted) return false;
+          const id = `${devKey({ user_id: r.sender_user, device_id: r.sender_device })}\n${r.sender_key}`;
+          return trusted.has(id) || this.signedOut(accepted, r.sender_user, kept.get(id));
+        };
+        const keys = [...(await this.store.list<InboundRecord>('in:')), ...(await this.store.list<InboundRecord>('inb:'))].filter(([, r]) => backed(r)).map(([k]) => k);
+        const queued: string[] = [];
+        // Read again as they are written: a message that opens meanwhile lifts `outside` without the lock.
+        if (keys.length > 0) await this.store.transact(keys, (current) => current.flatMap((r, i): [string, unknown][] => {
+          if (!backed(r as InboundRecord | undefined)) return [];
+          const now: InboundRecord = { ...(r as InboundRecord), vouched: true };
+          if (!worthBackup(now)) return [[keys[i], now]];
+          queued.push(keys[i]);
+          return [[keys[i], now], [backupQueueKey(keys[i]), keys[i]]];
+        }));
+        for (const u of users) this.rechecked.add(u);
+        const settled = users.filter((u) => identities.has(u));
+        await this.store.write([], [...settled.map(recheckKey), ...[...kept.keys()].filter((k) => settled.includes(k.split('\n')[0])).map((k) => HELD + k)]);
+        return queued.map((k) => k.split(':')[2]);
+      });
+      for (const id of new Set(sessions)) this.backupSoon(id);
+    } catch (e) {
+      if (isTransient(e)) this.reportTransient();
+      else this.reportVerdict(e);
+    }
+  }
+
+  /** Colleagues with held keys to check now, and the signed keys kept of their devices (HELD). */
+  private async toRecheck(): Promise<{ users: string[]; kept: Map<string, SignedDevice> }> {
+    const kept = new Map((await this.store.list<SignedDevice>(HELD)).map(([k, d]) => [k.slice(HELD.length), d]));
+    const noted = (await this.store.list(RECHECK)).map(([k]) => k.slice(RECHECK.length));
+    const users: string[] = [];
+    for (const u of new Set([...[...kept.keys()].map((k) => k.split('\n')[0]), ...noted])) {
+      if (!this.rechecked.has(u) && !(await this.identity.changeOpen(u))) users.push(u);
+    }
+    return { users, kept };
+  }
+
+  /** Whether device d of userId, which signed out, was theirs: it is off their newest list, and the
+   * identity accepted signed exactly its keys (InboundRecord.vouched). One that is on the list and yet
+   * not trusted (its signature withheld, or once taken off) is no such device. */
+  private signedOut(accepted: AcceptedIdentity, userId: string, d: SignedDevice | undefined): boolean {
+    return d !== undefined && !accepted.listed.has(d.device_id) && this.identity.crossSigned(accepted.master, accepted.tenantId, userId, d);
   }
 
   /** Checks a room's members' identities when it opens, so a reader sees a change before sending. */
@@ -1567,9 +1647,32 @@ export class CryptoEngine {
    * key is new here waits for it to be saved (keySaved) before it shows. */
   async decrypt(m: SealedMessage, expect?: (inner: RoomInner) => string | undefined, whole?: (inner: RoomInner) => Promise<boolean>): Promise<Opened> {
     const opened = await openStored(this.store, this.key, m, expect, whole);
+    if (opened.state !== 'decrypted') return opened;
+    const sessionId = parseEnvelope(m.body)?.session_id ?? '';
+    // It shows in any case; the next time it opens tries this again.
+    if (opened.outside) await this.sentByMember(opened.outside, sessionId).catch(() => undefined);
     // Asked only now: the key may have been stored while this looked for it.
-    if (opened.state === 'decrypted') await this.keySaved(parseEnvelope(m.body)?.session_id ?? '');
+    await this.keySaved(sessionId);
     return opened;
+  }
+
+  /**
+   * A message in the room opened with the key stored under ik, whose sender had left the room as it
+   * arrived. The server takes messages only from members, so they sent it as one, and the key may go
+   * to the key backup, if its sender is vouched for. That is the server's word, as its member list is.
+   * This takes no lock: an operation that read the key before may write `outside` back, and the next
+   * time the message opens lifts it again.
+   */
+  private async sentByMember(ik: string, sessionId: string): Promise<void> {
+    let queued = false;
+    await this.store.transact([ik], ([r]) => {
+      queued = false;
+      if (!(r as InboundRecord | undefined)?.outside) return [];
+      const { outside: _, ...lifted } = r as InboundRecord;
+      queued = worthBackup(lifted) && !lifted.from_backup;
+      return [[ik, lifted], ...(queued ? [[backupQueueKey(ik), ik] as [string, unknown]] : [])];
+    });
+    if (queued) this.backupSoon(sessionId);
   }
 
   wasEdited(m: Omit<SealedMessage, 'body'>): Promise<boolean> {
@@ -1587,7 +1690,8 @@ export class CryptoEngine {
   /**
    * Reads the device's to-device mailbox and stores the room keys in it. Mail is acknowledged
    * once it is handled, kept or refused; a network failure leaves the rest for the next wake.
-   * Returns the IDs of the room sessions that arrived.
+   * Returns the IDs of the room sessions that arrived. Then the held keys of colleagues whose
+   * identity change is settled by now are checked (recheckHeld).
    */
   async receive(): Promise<string[]> {
     const fresh: string[] = [];
@@ -1603,6 +1707,7 @@ export class CryptoEngine {
       if (fresh.length > 0) for (const fn of this.listeners) fn(fresh);
       if (usedOneTimeKey) await this.publishKeys().catch(() => undefined);
     }
+    await this.recheckHeld();
     return fresh;
   }
 
@@ -1612,7 +1717,7 @@ export class CryptoEngine {
         const mail = await this.server.mailbox(this.deviceId);
         if (mail.length === 0) return;
         const identities: Identities = new Map();
-        const trusted = await this.trustedSenders(mail, identities);
+        const trusted = await this.trustedSenders(mail.map((m) => m.sender_user_id), identities);
         const handled: number[] = [];
         let stop = false;
         let failure: unknown;
@@ -1645,14 +1750,14 @@ export class CryptoEngine {
   }
 
   /**
-   * The senders of mail whose master key vouches for them, as "user\ndevice\ncurve25519".
+   * The devices of the senders whose master key vouches for them, as "user\ndevice\ncurve25519".
    * Only their sessions go to the key backup, so no one can fill a member's backup or bake an
    * impersonation into it by mailing room keys. A lookup that fails is a transient failure:
    * the mail stays queued rather than having its keys stored as unvouched. identities gets the
    * accepted identity of each sender whose newest device list the server shows (handleMail).
    */
-  private async trustedSenders(mail: Mail[], identities: Identities): Promise<Set<string>> {
-    const users = [...new Set(mail.map((m) => m.sender_user_id).filter((u) => isStr(u, 128)))];
+  private async trustedSenders(senders: string[], identities: Identities): Promise<Set<string>> {
+    const users = [...new Set(senders.filter((u) => isStr(u, 128)))];
     try {
       return new Set((await this.verifiedDevices(users, undefined, this.server, identities)).map((t) => `${devKey(t)}\n${t.curve25519}`));
     } catch (e) {
@@ -1677,12 +1782,9 @@ export class CryptoEngine {
     if (!checked || checked.target.curve25519 !== c.sender_key) throw new Error('Mail from an unverified device');
     const sender = checked.target;
     const verified = trusted.has(`${devKey(sender)}\n${sender.curve25519}`);
-    // A device its owner signed out after sending is off their list. The signature of their identity
-    // that came with the mail still says it was theirs (InboundRecord.vouched). One that is on the list
-    // and yet not trusted (its signature withheld, or once taken off) is no such device.
+    // A device its owner signed out after sending: the signature that came with the mail still says it was theirs.
     const accepted = identities.get(sender.user_id);
-    const vouched = !verified && accepted !== undefined && !accepted.listed.has(sender.device_id) &&
-      this.identity.crossSigned(accepted.master, accepted.tenantId, sender.user_id, m.sender_keys as DeviceKeys);
+    const vouched = !verified && accepted !== undefined && this.signedOut(accepted, sender.user_id, m.sender_keys);
     const { plaintext, preKey, writes } = await this.olmDecrypt(sender.curve25519, c.type, c.body);
     // The Olm step succeeded, so its state is kept even if what it carried is refused below.
     let bad: unknown;
@@ -1699,7 +1801,14 @@ export class CryptoEngine {
     const cover: [string, unknown][] = room?.cover ? [[backupCoverKey(room.cover.sender_key, room.sessionId), room.cover]] : [];
     // Only a copy from a device its owner's identity vouches for, of a room its sender is in, is queued for the key backup.
     const backup = [...primary, ...cover].filter(([, r]) => worthBackup(r as InboundRecord) && !(r as InboundRecord).from_backup).map(([k]): [string, unknown] => [backupQueueKey(k), k]);
-    await this.store.write([...writes, ...primary, ...cover, ...backup]);
+    // A change of the sender's identity waits for the user: what shows whose device it was stays until then.
+    const held: [string, unknown][] = [];
+    if (room && !verified && !vouched && (await this.identity.changeOpen(sender.user_id))) {
+      const { device_id, curve25519, ed25519, xwing_key, master_signature } = m.sender_keys!;
+      held.push([`${HELD}${devKey(sender)}\n${sender.curve25519}`, { device_id, curve25519, ed25519, xwing_key, master_signature } satisfies SignedDevice]);
+    }
+    await this.store.write([...writes, ...primary, ...cover, ...backup, ...held]);
+    if (held.length > 0) this.rechecked.delete(sender.user_id);
     if (room && backup.length > 0) this.backupSoon(room.sessionId);
     if (bad !== undefined) throw bad;
     return room ? { sessionId: room.sessionId, preKey } : undefined;
