@@ -15,12 +15,17 @@ export interface InboundRecord {
   /** Set when the sending device was vouched for by its member's master key on arrival. */
   verified?: boolean;
   /** Set when the sending device was off its member's list as the key arrived, but the mail carried
-   * their identity's signature over it: they signed out after sending. That proves whose device it
+   * their identity's signature over it: they signed out after sending. Also when that identity was
+   * accepted only after the key arrived (engine.ts recheckHeld). That proves whose device it
    * was, not when it sent. So the key goes to the key backup (marked there too), but it never
    * authenticates a message and never decides which edit is the newest. */
   vouched?: boolean;
+  /** Set while a change of its sender's identity waits for the user: which kept signature came with
+   * this key (engine.ts HELD, heldHash). Only that one can make it `vouched` later. */
+  held?: string;
   /** Set when its sender was not a member of the room as the key arrived: usable here, but not
-   * put in the key backup (worthBackup). A copy from a member lifts it. */
+   * put in the key backup (worthBackup). A copy from a member lifts it, and so does a message in
+   * the room that opens with it (engine.ts sentByMember). */
   outside?: boolean;
 }
 

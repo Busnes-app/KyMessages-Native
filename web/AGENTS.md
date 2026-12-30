@@ -128,11 +128,11 @@ Owns user interface components, service worker caching, PWA installation manifes
   `signableCount` refuses to sign a version or epoch only the server names that lies more than
   1,000,000 past what this device could check. Only
   sessions from vouched senders (and own) queue (`bq:`) for the key backup, and of those not one whose sender
-  was no member of the room as it arrived (`InboundRecord.outside`, lifted by a copy they send as a member; everything
+  was no member of the room as it arrived (`InboundRecord.outside`, lifted by a copy they send as a member, or by a message in the room that opens with it, `engine.sentByMember`; everything
   that queues or sends asks `worthBackup`). A key from a device that had signed out before it was read queues too
   (`InboundRecord.vouched`, covers included): the accepted identity signed the device, and the server shows its newest list
   without it (`TrustedMaster.listed`, the list as signed; `devices` leaves out those once removed). The sealed entry carries the mark; such a key never authenticates and is never
-  `proven`, so it decides no edit order (`e2ee.trust` `backup-unproven` once restored). A new key is flushed at once, and `decrypt` and `encrypt` wait for
+  `proven`, so it decides no edit order (`e2ee.trust` `backup-unproven` once restored). Keys that arrive while a change of the sender's identity is open are checked again once it is accepted (`engine.recheckHeld`, after an accept and each `receive`; `held:` keeps the sending device's signed keys until then, one entry per signature, and `InboundRecord.held` names the one a key arrived with: without it a key is never upgraded) and become `vouched`, never `verified`. A new key is flushed at once, and `decrypt` and `encrypt` wait for
   it outside the lock (`engine.keySaved`: until it landed or failed, at most `KEY_SAVE_MS` from the first wait on, never counted while the lock is held by the caller's own operation), so a page closed right after
   a message showed leaves its key in the backup; the upload uses fetch `keepalive` up to `KEEPALIVE_MAX`. The queue is flushed as signed
   batches for the current backup generation (refetched after a `409`); entries the server

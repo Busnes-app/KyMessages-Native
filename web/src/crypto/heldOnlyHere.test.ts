@@ -78,9 +78,9 @@ describe('messages that can only be read in this browser', () => {
     }
     expect(await read(bob.e, m)).toBe('hello');
     await bob.e.finishBackup();
-    expect(await onNewBrowser(server, bob.recoveryKey, m)).toBe(left ? 'waiting' : 'hello');
+    expect(await onNewBrowser(server, bob.recoveryKey, m)).toBe('hello');
     expect(await unsavedKeys(bob.store)).toMatchObject({ keys: false }); // none waits for the backup
-    expect(await heldOnlyHere(bob.store)).toBe(left);
+    expect(await heldOnlyHere(bob.store)).toBe(false);
   });
 
   it('the key change of the sender is accepted after the key came', async () => {
@@ -97,11 +97,10 @@ describe('messages that can only be read in this browser', () => {
     const changes = await bob.e.identityChanges();
     expect(changes).toHaveLength(1);
     for (const c of changes) await bob.e.acceptIdentity('u_alice', c.previous, c.fingerprint);
-    await bob.e.receive();
     await bob.e.finishBackup();
-    expect(await onNewBrowser(server, bob.recoveryKey, m)).not.toBe('after');
+    expect(await onNewBrowser(server, bob.recoveryKey, m)).toBe('after');
     expect(await unsavedKeys(bob.store)).toMatchObject({ keys: false }); // none waits for the backup
-    expect(await heldOnlyHere(bob.store)).toBe(true);
+    expect(await heldOnlyHere(bob.store)).toBe(false);
   });
 
   it('an older unvouched copy kept beside a backed-up one', async () => {
@@ -111,10 +110,11 @@ describe('messages that can only be read in this browser', () => {
     server.join('r', 'u_alice', 'u_bob');
     const first = await send(alice.e, 'first');
     server.leave('r', 'u_alice');
-    expect(await read(bob.e, first)).toBe('first');
+    await bob.e.receive();
     const [[ik, held]] = await bob.store.list<InboundRecord>('in:');
     const { outside: _, ...rest } = held;
-    await bob.store.write([[ik, { ...rest, verified: false }]]); // as after a sign-out of the sender
+    await bob.store.write([[ik, { ...rest, verified: false }]]); // as from a device nobody vouches for
+    expect(await read(bob.e, first)).toBe('first');
     server.join('r', 'u_alice');
     const out = (await alice.store.get<{ shared: Record<string, string> }>('out:r'))!;
     delete out.shared[`u_bob\n${bob.e.deviceId}`];
