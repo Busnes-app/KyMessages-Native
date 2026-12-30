@@ -141,7 +141,10 @@ Owns user interface components, service worker caching, PWA installation manifes
   pages forward under one lock per page with a stored cursor (`backup:restore`) that `status()`
   resumes, reopening waiting messages per page. A sign-out the person chose first sends what
   waits (`finishKeyBackup`: mailbox, `bq:`, `bqf:`, `bqr:`; at most `BACKUP_MS`, 5 s, and only to
-  the backup of the identity this device verified). Only keys that wait for the backup count (`unsavedKeys`), not every key in the store. If such keys are left, or the attempt failed in a
+  the backup of the identity this device verified). Two questions, kept apart: `keys` is about keys that wait for the backup (`unsavedKeys`), `onlyHere` about
+  keys that never go there (`heldOnlyHere`: not `worthBackup`, `in:` and `inb:`, unless the other copy of the
+  session goes there and reaches as far back). `onlyHere` only asks: it never reaches `retireDevice`, whose
+  `anyway` gives up the keys that wait, and it is read after them with its own limit (`HELD_READ_MS`; `unknown` asks too). If such keys are left, or the attempt failed in a
   store with an identity, or messages are unsent (`unsentKeys` in the store, `leaveGuard`'s
   `heldInTabs` for those not kept: a shared Web Lock each, or without Web Locks a `localStorage` entry of random IDs and a time, void after 3 minutes unless renewed), `App.tsx` asks (`SignOutAnyway`) before anything is retired or deleted.
   A store that cannot be read in time counts as keys left (`unread`). Chat sends nothing new from the

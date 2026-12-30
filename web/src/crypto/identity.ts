@@ -221,6 +221,17 @@ export async function unsavedKeys(store: Pick<CryptoStore, 'get' | 'list'>): Pro
   for (const [, ik] of queued) if (!keys) keys = worthBackup(await store.get<InboundRecord>(ik));
   return { keys, identity: (await store.get(IDENTITY)) !== undefined };
 }
+
+/** Whether a store holds a room key that is lost with it and never goes into the key backup (worthBackup),
+ * unless another copy of its session that does reaches as far back. */
+export async function heldOnlyHere(store: Pick<CryptoStore, 'list'>): Promise<boolean> {
+  const primary = new Map(await store.list<InboundRecord>('in:'));
+  const cover = new Map((await store.list<InboundRecord>('inb:')).map(([k, r]) => [k.replace(/^inb:/, 'in:'), r]));
+  const saved = (r: InboundRecord | undefined, from: number) => worthBackup(r) && r.first_index <= from;
+  const lost = (r: InboundRecord, other: InboundRecord | undefined) => !saved(r, r.first_index) && !saved(other, r.first_index);
+  return [...primary].some(([k, r]) => lost(r, cover.get(k))) || [...cover].some(([k, r]) => lost(r, primary.get(k)));
+}
+
 /** The newest published identity this browser held, kept to put it back (KeptRecord). */
 const RECORD = 'identity:record';
 type KeptRecord = Pick<OwnMaster, 'version' | 'master_key' | 'self_signature' | 'backup_key' | 'recovery'> & {

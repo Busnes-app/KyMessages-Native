@@ -1,12 +1,12 @@
 import type { LostAtSignOut } from '../chat/e2ee';
 import { ChatDialog } from './chat/ChatModals';
 
-/** Asked when a sign-out would delete unsent messages, or keys that are not in the key backup or may
- * not be. `canSend`: this sign-in can still send them. */
+/** Asked when a sign-out would delete unsent messages, or keys that are not in the key backup, may
+ * not be, or never go there. `canSend`: this sign-in can still send them. */
 export function SignOutAnyway({ lost, canSend, onAnswer }: { lost: LostAtSignOut; canSend: boolean; onAnswer: (anyway: boolean) => void }) {
   const n = lost.unsent.length;
   const one = n === 1;
-  const title = !lost.keys ? (one ? 'A message has not been sent' : 'Some messages have not been sent')
+  const title = !lost.keys && !lost.onlyHere ? (one ? 'A message has not been sent' : 'Some messages have not been sent')
     : n > 0 || lost.unread ? 'Some messages may be lost' : 'Some messages may become unreadable';
   return (
     <ChatDialog title={title} onClose={() => onAnswer(false)}>
@@ -23,6 +23,12 @@ export function SignOutAnyway({ lost, canSend, onAnswer }: { lost: LostAtSignOut
             <p>Chat could not make sure that the keys to all your messages are in your key backup. This browser may hold the only copy of some.</p>
             <p>If you sign out now, those keys are deleted, and you may not be able to read the messages again. To keep them, stay signed in, make sure that you are online and that encryption is set up in this browser, and sign out later.</p>
           </>
+        )}
+        {lost.onlyHere && (
+          <p>
+            {lost.onlyHere === 'some' ? 'Some messages can only be read in this browser.' : 'Chat could not check whether some messages can only be read in this browser.'}
+            {' If you sign out, you may not be able to read them again. To keep reading them, stay signed in here.'}
+          </p>
         )}
       </div>
       <div className="chat-modal-foot">

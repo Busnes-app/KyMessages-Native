@@ -365,7 +365,7 @@ export const App: React.FC = () => {
   };
 
   // The person decides about what a sign-out would delete for good: keys that are not in the key
-  // backup, messages that were not sent. False: stay, or this tab has left meanwhile.
+  // backup or never go there, messages that were not sent. False: stay, or this tab has left meanwhile.
   const mayLose = async (run: symbol, lost: LostAtSignOut): Promise<boolean> => {
     const go = await new Promise<boolean>((answer) => setAskSignOut({ lost, answer }));
     if (signingOut.current !== run) return false;
@@ -388,10 +388,10 @@ export const App: React.FC = () => {
     setError('');
     const id = user?.id;
     const nothing: LostAtSignOut = { keys: false, unsent: [] };
-    const unknown: LostAtSignOut = { keys: true, unsent: [], unread: true };
+    const unknown: LostAtSignOut = { keys: true, onlyHere: 'unknown', unsent: [], unread: true };
     const lost = id === undefined ? nothing : await finishKeyBackup(id).catch(() => unknown);
     if (signingOut.current !== run) return;
-    if ((lost.keys || lost.unsent.length > 0) && !(await mayLose(run, lost))) return;
+    if ((lost.keys || lost.onlyHere || lost.unsent.length > 0) && !(await mayLose(run, lost))) return;
     let retirement: ReturnType<typeof retireDevice> | undefined;
     try {
       // The server drops this browser's push subscription with the session, so a refused
@@ -408,7 +408,7 @@ export const App: React.FC = () => {
       for (let known = lost; id !== undefined;) {
         const now = await lostAtSignOut(id, !retirement?.unsaved()).catch(() => unknown);
         if (signingOut.current !== run) return;
-        if (!((now.keys && !known.keys) || (now.unread && !known.unread) || now.unsent.some((k) => !known.unsent.includes(k)))) break;
+        if (!((now.keys && !known.keys) || (now.onlyHere && !known.onlyHere) || (now.unread && !known.unread) || now.unsent.some((k) => !known.unsent.includes(k)))) break;
         letHoldRunOut();
         if (!(await mayLose(run, now))) {
           if (signedInRef.current) void retirement?.replaceIfRetired().catch(() => undefined);

@@ -7,7 +7,7 @@ import { keepStorage } from '../persist';
 import type { CallCrypto } from '../rtc/callE2EE';
 import { Conflict, CryptoEngine, DeviceChanged, EARLY, NotVerified, openStored, wasEdited, type ClaimedKey, type DeviceKeys, type KeyServer, type Mail, type QueryResult, type RoomInner } from '../crypto/engine';
 import type { BackupEntry, DeviceList, IdentityChange, IdentityStatus, KeyringWrapSecrets, MasterKeyRecord, OwnMaster, PairingJoin, PairingOffer } from '../crypto/identity';
-import { CannotList, readKeyBackup, Rollback, unsavedKeys } from '../crypto/identity';
+import { CannotList, heldOnlyHere, readKeyBackup, Rollback, unsavedKeys } from '../crypto/identity';
 import { loadCrypto } from '../crypto/index';
 import { expectOriginal, messageFiles, needsOriginal, type MessageFiles, type OpenedEnvelope } from '../crypto/attachments';
 import { ensurePQC, loadPQC, type BotDevice, type Hybrid } from '../pqc/index';
@@ -1140,8 +1140,11 @@ export function openMessages(list: ChatMessage[]): Promise<ChatMessage[]> {
 }
 
 export interface LostAtSignOut {
-  /** Room keys are left, or may be. */
+  /** Room keys that wait for the key backup are left, or may be. */
   keys: boolean;
+  /** Room keys are held that never go into the key backup ('some'), or that could not be checked. Never a
+   * reason to give up those that wait: retireDevice does not hear of it. */
+  onlyHere?: 'some' | 'unknown';
   /** Send keys of the messages the server has not confirmed: kept in the store, or only on this page. */
   unsent: string[];
   /** The store could not be read in time, so it may hold more of both. */
@@ -1164,8 +1167,29 @@ export async function finishKeyBackup(userId: string): Promise<LostAtSignOut> {
   return lostAtSignOut(userId, sent);
 }
 
+// How long a sign-out looks through every room key held here, up to the backup's limit of them.
+const HELD_READ_MS = 3000;
+
 /** What deleting userId's store now would lose. sent: false after a backup attempt that did not finish. */
 export async function lostAtSignOut(userId: string, sent = true): Promise<LostAtSignOut> {
+  const lost = await waitingAtSignOut(userId, sent);
+  if (lost.unread) return { ...lost, onlyHere: 'unknown' }; // nothing in it could be checked
+  // After it and with its own limit: many keys must not make the look at what waits run out of time.
+  const count = async () => {
+    const store = await openExistingStore(userId);
+    if (!store) return undefined;
+    try {
+      return (await heldOnlyHere(store)) ? 'some' as const : undefined;
+    } finally {
+      store.close();
+    }
+  };
+  const onlyHere = await within(count().catch(() => 'unknown' as const), HELD_READ_MS, 'unknown' as const);
+  return onlyHere ? { ...lost, onlyHere } : lost;
+}
+
+/** The part of it that waits: for the key backup, or to be sent. */
+async function waitingAtSignOut(userId: string, sent: boolean): Promise<LostAtSignOut> {
   const look = async (): Promise<LostAtSignOut> => {
     const held = await heldInTabs(); // before the store: a message goes from here to there
     const store = await openExistingStore(userId);

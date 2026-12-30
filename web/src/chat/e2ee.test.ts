@@ -7,7 +7,8 @@ import { onReauthRequired } from '../api';
 import { CryptoEngine, EARLY, NotVerified, type Opened, type RoomInner, type SealedMessage } from '../crypto/engine';
 import { FakeKeyServer, TENANT } from '../crypto/fakeKeyServer';
 import { pqc } from '../pqc/index';
-import { isTransient, OLDER, REPLAY } from '../crypto/records';
+import * as identityModule from '../crypto/identity';
+import { type InboundRecord, isTransient, OLDER, REPLAY } from '../crypto/records';
 import { sendMessage } from './client';
 import { httpFake, type Block } from './httpFake';
 import { SEAL_WAIT_MS } from './unsentSends';
@@ -1257,11 +1258,44 @@ describe('signing out with keys that are not in the key backup yet', () => {
     expect(t.server.backups.get('u_alice')?.size).toBeGreaterThan(0);
   });
 
+  it('tells keys that never go to the backup from those that wait, and still protects the ones that wait', async () => {
+    const t = await closedTooSoon();
+    // A second key of bob's, held here but not fit for the backup, beside the one that waits.
+    const store = await openCryptoStore('u_alice');
+    const [[key, record]] = await store.list<InboundRecord>('in:');
+    await store.write([[`${key}x`, { ...record, verified: false }]]);
+    store.close();
+    t.net.backup = false;
+    await startE2EE('u_alice');
+    expect(await finishKeyBackup('u_alice')).toEqual({ keys: true, unsent: [], onlyHere: 'some' });
+    // Not given up: the device stays until the person decides about the keys that wait.
+    const retiring = retireDevice();
+    expect(await retiring.wait).toBe(false);
+    expect(retiring.unsaved()).toBe(true);
+    expect(await lostAtSignOut('u_alice', false)).toEqual({ keys: true, unsent: [], onlyHere: 'some' });
+    t.net.backup = true;
+    expect(await finishKeyBackup('u_alice')).toEqual({ keys: false, unsent: [], onlyHere: 'some' });
+  });
+
+  it('warns when the keys held here cannot be counted, without giving up those that wait', async () => {
+    await closedTooSoon();
+    await startE2EE('u_alice');
+    expect(await finishKeyBackup('u_alice')).toEqual(nothing);
+    const count = vi.spyOn(identityModule, 'heldOnlyHere').mockRejectedValueOnce(new Error('read failed'));
+    expect(await lostAtSignOut('u_alice')).toEqual({ ...nothing, onlyHere: 'unknown' });
+    count.mockReturnValueOnce(new Promise(() => {})); // never answers
+    expect(await lostAtSignOut('u_alice')).toEqual({ ...nothing, onlyHere: 'unknown' });
+    const store = await openCryptoStore('u_alice');
+    await store.write((await store.list<InboundRecord>('in:')).map(([k, r]) => [k, { ...r, outside: true }]));
+    store.close();
+    expect(await lostAtSignOut('u_alice')).toEqual({ ...nothing, onlyHere: 'some' });
+  });
+
   it('says that it could not look when the store does not answer', async () => {
     await closedTooSoon();
     const open = vi.spyOn(indexedDB, 'open').mockImplementation(() => ({}) as IDBOpenDBRequest); // never answers
     try {
-      expect(await lostAtSignOut('u_alice')).toEqual({ keys: true, unsent: [], unread: true });
+      expect(await lostAtSignOut('u_alice')).toEqual({ keys: true, onlyHere: 'unknown', unsent: [], unread: true });
     } finally {
       open.mockRestore();
     }
