@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -159,9 +160,19 @@ func disableGuests(t *testing.T, m *CallManager, st store.Store) {
 }
 
 // Another replica disables guests while a guest join waits in CreateRoom. The late CreateRoom
-// recreates the room the disable deleted; the join must retire it again and mint no token.
+// recreates the room the disable deleted; the join must retire it again and mint no token, also
+// when guests were allowed again before CreateRoom finished.
 func TestRoomCallGuestJoinRacingDisableRetiresRecreatedRoom(t *testing.T) {
 	t.Parallel()
+	for _, reenabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reenabled=%v", reenabled), func(t *testing.T) {
+			t.Parallel()
+			testGuestJoinRacingDisable(t, reenabled)
+		})
+	}
+}
+
+func testGuestJoinRacingDisable(t *testing.T, reenabled bool) {
 	ctx := context.Background()
 	lk := newFakeLiveKit(t)
 	m, st, guest := guestCall(t, lk)
@@ -188,6 +199,11 @@ func TestRoomCallGuestJoinRacingDisableRetiresRecreatedRoom(t *testing.T) {
 		t.Fatal("guest join never reached CreateRoom")
 	}
 	disableGuests(t, m, st)
+	if reenabled {
+		if _, _, err := st.Chat().SetTenantAllowMeetingGuests(ctx, routedOrg, true); err != nil {
+			t.Fatal(err)
+		}
+	}
 	close(release)
 	res := <-done
 	if res.err == nil || res.resp != nil {

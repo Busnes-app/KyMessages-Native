@@ -694,3 +694,46 @@ func TestRenewCallRoomsInPortions(t *testing.T) {
 		t.Fatalf("renewed %v, %v, want all but the second portion and an error", kept, err)
 	}
 }
+
+// RetireStaleCallMedia takes a room as live only if every one of its comparisons holds: each case
+// differs from the live room in one of them alone.
+func TestStaleCallMediaIsRetiredByEachComparisonAlone(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, _ := callRoutingStore(t)
+	const org = "00000000-0000-4000-8000-0000000000e1"
+	u, live := seedCallRoom(t, s, org, "compared-room", "compared-user")
+	seat := CallSeat{UserID: u.ID, PeerID: "peer-" + u.ID, SessionHash: "call-session-" + u.ID}
+	for _, tc := range []struct {
+		name   string
+		change func(*CallSession, *CallSeat)
+		stale  bool
+	}{
+		{"live", func(*CallSession, *CallSeat) {}, false},
+		{"live, no seat asked", func(_ *CallSession, seat *CallSeat) { *seat = CallSeat{} }, false},
+		{"call", func(cs *CallSession, seat *CallSeat) { cs.ID, *seat = "call-other", CallSeat{} }, true},
+		{"organisation", func(cs *CallSession, seat *CallSeat) {
+			cs.TenantID, *seat = "00000000-0000-4000-8000-0000000000e2", CallSeat{}
+		}, true},
+		{"epoch", func(cs *CallSession, seat *CallSeat) { cs.Epoch++; *seat = CallSeat{} }, true},
+		{"room name", func(cs *CallSession, _ *CallSeat) { cs.LiveKitRoom += "-old" }, true},
+		{"seat's person", func(_ *CallSession, seat *CallSeat) { seat.UserID = "other-user" }, true},
+		{"seat's peer", func(_ *CallSession, seat *CallSeat) { seat.PeerID = "peer-other" }, true},
+		{"seat's session", func(_ *CallSession, seat *CallSeat) { seat.SessionHash = "other-session" }, true},
+		{"guests are off", func(_ *CallSession, seat *CallSeat) { seat.Guest = true }, true},
+	} {
+		cs, asked := *live, seat
+		tc.change(&cs, &asked)
+		stale, err := s.Chat().RetireStaleCallMedia(ctx, &cs, asked, true)
+		if err != nil || (stale != nil) != tc.stale {
+			t.Errorf("%s: retired %+v %v, want retired %v", tc.name, stale, err, tc.stale)
+		}
+	}
+	// The seat was moved on to a later epoch than the room asked about.
+	if _, err := s.db.ExecContext(ctx, `UPDATE call_seats SET media_epoch=media_epoch+1`); err != nil {
+		t.Fatal(err)
+	}
+	if stale, err := s.Chat().RetireStaleCallMedia(ctx, live, seat, true); err != nil || stale == nil {
+		t.Errorf("seat's epoch: retired %+v %v", stale, err)
+	}
+}

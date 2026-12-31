@@ -3,6 +3,7 @@ package chat
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,7 +14,7 @@ import (
 // A single-tenant SFU setup snapshots the call and its guests, pauses in CreateRoom, and an
 // admin turns guests off meanwhile: the call rotates to a new room and the old one is
 // deleted. The resumed setup must not leave the old room recreated, nor mint a token or send
-// a migration for the removed guest.
+// a migration for the removed guest, also when guests were allowed again before it resumed.
 func TestSingleCallStaleSFUSetupAfterGuestRevocation(t *testing.T) {
 	t.Parallel()
 	const org = "org-a"
@@ -36,8 +37,9 @@ func TestSingleCallStaleSFUSetupAfterGuestRevocation(t *testing.T) {
 			return err
 		}},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+	for i := range 2 * len(cases) {
+		tc, reenabled := cases[i/2], i%2 == 1
+		t.Run(fmt.Sprintf("%s/reenabled=%v", tc.name, reenabled), func(t *testing.T) {
 			t.Parallel()
 			ctx := context.Background()
 			st := openChatTestStore(t)
@@ -97,6 +99,11 @@ func TestSingleCallStaleSFUSetupAfterGuestRevocation(t *testing.T) {
 			}
 			if err := m.RevokeTenantGuests(ctx, org); err != nil {
 				t.Fatal(err)
+			}
+			if reenabled {
+				if _, _, err := st.Chat().SetTenantAllowMeetingGuests(ctx, org, true); err != nil {
+					t.Fatal(err)
+				}
 			}
 			close(release)
 			if err := <-done; tc.hostSFU && !errors.Is(err, ErrCallSeatLost) {
