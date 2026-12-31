@@ -251,6 +251,12 @@ func (s *sessionStore) ApplySSOSignInAgain(ctx context.Context, issuer, subject,
 	return s.applySSOLogout(ctx, issuer, subject, orgID, sid, jti, issuedAt, endSignInAgain)
 }
 
+// ApplySSORestored is ApplySSOSignInAgain for a logout that only a restore of KyIdentity caused:
+// browsers keep their data too, unless something stronger is on record or comes later.
+func (s *sessionStore) ApplySSORestored(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error) {
+	return s.applySSOLogout(ctx, issuer, subject, orgID, sid, jti, issuedAt, endRestored)
+}
+
 // ApplySSOOrgPause is ApplySSOSignInAgain for a logout caused by the org or a pause of the person:
 // browsers keep their data too.
 func (s *sessionStore) ApplySSOOrgPause(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error) {

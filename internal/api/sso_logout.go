@@ -158,6 +158,9 @@ func (s *Server) handleKyIdentityLogout(w http.ResponseWriter, r *http.Request) 
 	switch claims.Reason {
 	case sso.LogoutSignInAgain:
 		apply, closeSockets = s.store.Sessions().ApplySSOSignInAgain, s.chatHub.ExpireSession
+		if claims.Restored { // no auth.revoked for a browser: it asks /api/auth/me, as after a session that ran out
+			apply, closeSockets = s.store.Sessions().ApplySSORestored, s.chatHub.RenewSession
+		}
 	case sso.LogoutOrgNotActive:
 		apply, closeSockets = s.store.Sessions().ApplySSOOrgPause, s.chatHub.RenewSession
 	}

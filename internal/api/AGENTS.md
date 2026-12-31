@@ -60,7 +60,9 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   (KyIdentity was restored from a backup), in either mode, ends the sessions as expired
   (`ApplySSOSignInAgain`, `Hub.ExpireSession`): 401 `session_expired`, on which apps keep their data;
   a later logout without a reason makes it `session_revoked`
-  (`TestSignInAgainLogoutExpiresTheSession`). Any other reason, or none, is a sign-out. A sid
+  (`TestSignInAgainLogoutExpiresTheSession`). With `ky_restored: true` beside it (`ApplySSORestored`, `Hub.RenewSession`) a
+  browser keeps its data too, as after a session that ran out, until a logout without the claim or another event ends it;
+  apps get the same as without it (`TestOnlyAKyIdentityRestoreKeepsTheBrowsersData`, `TestARestoreClosesSocketsWithoutARevocation`). Any other reason, or none, is a sign-out. A sid
   `agents.<unix seconds>.<64 hex>` (`sso.LogoutAgents`: the person signed out everywhere or got a new password) ends only the tokens of the bots they own,
   issued with a sign-in up to the smaller of that time and `iat` (KyIdentity's clock on both sides; an owner still using such a sign-in gets 409 for their own bots, `TestSignOutEverywhereGoesByTheSignIn`), with the bots' sockets and devices (`endOwnerAgentTokens`, audit `agent.owner_signed_out`);
   sessions, push and calls stay, and a `ky_reason` on it means nothing. It spends no jti: repeated deliveries get 200 and end no token of a newer sign-in, but do end one another admin issued since (`TestSignOutEverywhereGoesByTheSignIn`).

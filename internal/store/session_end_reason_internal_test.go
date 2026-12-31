@@ -113,3 +113,63 @@ func TestAnExpiryIsRecordedAsOne(t *testing.T) {
 		}
 	}
 }
+
+// KyIdentity's restore ends a session like time does, but forgets nothing: a browser that still has to
+// delete what an earlier end told it to is told again, and a session that ended before is only kept on
+// record for longer, as after any other logout.
+func TestARestoreKeepsWhatIsOnRecord(t *testing.T) {
+	t.Parallel()
+	const issuer, org, id = "https://id.example", "00000000-0000-4000-8000-000000000064", "restored"
+	ctx := context.Background()
+	for _, sid := range []string{"sid", ""} {
+		t.Run("sid "+sid, func(t *testing.T) {
+			t.Parallel()
+			s, _ := callRoutingStore(t)
+			live := tombstoneUser(t, s, id, "sid", time.Hour)
+			user, err := s.Users().GetUserByID(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			exec := func(q string, args ...any) {
+				t.Helper()
+				if _, err := s.db.ExecContext(ctx, s.rebind(q), args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			now := time.Now().UTC()
+			if err := s.Sessions().CreateSession(ctx, &Session{TokenHash: "to delete", UserID: id, CreatedAt: now, ExpiresAt: now.Add(time.Hour), SSOSession: SSOSession{Issuer: issuer, SID: "sid", IssuedAt: now.Unix() + 1}}, user.PasswordHash); err != nil {
+				t.Fatal(err)
+			}
+			exec(`UPDATE sessions SET prior_ended = 1 WHERE token_hash = 'to delete'`)
+			ago := now.Add(-20 * 24 * time.Hour)
+			until := ago.Add(RevocationTombstoneTTL).Unix()
+			for by, expired := range map[string]int{"time": 1, "org": 1, "renewed": 1, "": 1, "event": 1, "revoked": 0} {
+				exec(`INSERT INTO session_revocations (token_hash, revoked_at, expires_at, expired, user_id, sso_sid, ended_by) VALUES (?, ?, ?, ?, ?, 'sid', ?)`, "by "+by, ago.Unix(), until, expired, id, by)
+			}
+			if _, _, err := s.Sessions().ApplySSORestored(ctx, issuer, id, org, sid, "jti", now.Unix()); err != nil {
+				t.Fatal(err)
+			}
+			for hash, want := range map[string]struct {
+				reason string
+				longer bool
+			}{
+				live: {SessionRanOut, true}, "to delete": {SessionEnded, true}, "by time": {SessionRanOut, true}, "by org": {SessionRanOut, true},
+				"by renewed": {SessionRanOut, true}, "by ": {"", true}, "by event": {SessionEnded, false}, "by revoked": {SessionEnded, false},
+			} {
+				if got, err := s.Sessions().SessionEndReason(ctx, hash); err != nil || got != want.reason {
+					t.Errorf("%q: %q %v, want %q", hash, got, err, want.reason)
+				}
+				var at, expires int64
+				if err := s.db.QueryRowContext(ctx, s.rebind(`SELECT revoked_at, expires_at FROM session_revocations WHERE token_hash = ?`), hash).Scan(&at, &expires); err != nil {
+					t.Fatal(err)
+				}
+				if (expires > until) != want.longer {
+					t.Errorf("%q: kept until %d, before %d, want longer: %v", hash, expires, until, want.longer)
+				}
+				if hash != live && hash != "to delete" && at != ago.Unix() {
+					t.Errorf("%q: its end moved from %d to %d", hash, ago.Unix(), at)
+				}
+			}
+		})
+	}
+}

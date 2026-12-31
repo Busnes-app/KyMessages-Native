@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
+import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 
 // Usage: node browser/server.mjs [port] [captcha provider] [suite]. Defaults: 5391, none, no SSO.
 const [port = '5391', captcha = 'none', mode] = process.argv.slice(2);
@@ -34,11 +35,29 @@ let idp;
 if (mode === 'suite') {
   Object.assign(env, { KY_KYIDENTITY_ISSUER: issuer, KY_KYIDENTITY_CLIENT_ID: 'browser', KY_KYIDENTITY_SECRET: 'browser-fixture-secret' });
   let domainMode = 'configured';
-  idp = createServer((req, res) => {
+  let person = ''; // who is signed in there; nobody: /authorize only shows its login hint
+  const codes = new Map();
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const jwt = (typ, claims) => {
+    const now = Math.floor(Date.now() / 1000);
+    const body = [{ alg: 'RS256', kid: 'browser', typ }, { iss: issuer, aud: 'browser', iat: now, exp: now + 120, ...claims }].map((part) => Buffer.from(JSON.stringify(part)).toString('base64url')).join('.');
+    return `${body}.${sign('sha256', Buffer.from(body), privateKey).toString('base64url')}`;
+  };
+  idp = createServer(async (req, res) => {
     const url = new URL(req.url, issuer);
     if (req.method === 'POST' && url.pathname === '/fixture/domains') {
       domainMode = url.searchParams.get('mode');
       return res.writeHead(204).end();
+    }
+    if (req.method === 'POST' && url.pathname === '/fixture/person') {
+      person = url.searchParams.get('name');
+      return res.writeHead(204).end();
+    }
+    // Ends every sign-in of a person, as KyIdentity does: ?name=, and the token's other claims as JSON.
+    if (req.method === 'POST' && url.pathname === '/fixture/logout') {
+      const token = jwt('logout+jwt', { sub: `sub-${url.searchParams.get('name')}`, jti: randomUUID(), events: { 'http://schemas.openid.net/event/backchannel-logout': {} }, ...JSON.parse(url.searchParams.get('claims')) });
+      const answer = await fetch(`http://127.0.0.1:${port}/api/sso/kyidentity/logout`, { method: 'POST', body: new URLSearchParams({ logout_token: token }) });
+      return res.writeHead(answer.status).end();
     }
     const json = (body) => {
       res.setHeader('Content-Type', 'application/json');
@@ -50,6 +69,23 @@ if (mode === 'suite') {
     if (url.pathname === '/api/suite/email-domains' && !url.search && req.headers.authorization === `Basic ${Buffer.from('browser:browser-fixture-secret').toString('base64')}`) {
       if (domainMode === 'unavailable') return res.writeHead(404).end();
       return json({ domains: domainMode === 'empty' ? [] : ['suite.test'] });
+    }
+    if (url.pathname === '/keys') return json({ keys: [{ ...publicKey.export({ format: 'jwk' }), kid: 'browser', alg: 'RS256', use: 'sig' }] });
+    if (url.pathname === '/token') {
+      let form = '';
+      for await (const chunk of req) form += chunk;
+      const code = new URLSearchParams(form).get('code');
+      const claims = codes.get(code);
+      codes.delete(code);
+      return claims ? json({ access_token: 'unused', token_type: 'Bearer', id_token: jwt('JWT', claims) }) : res.writeHead(400).end();
+    }
+    if (url.pathname === '/authorize' && person) {
+      const code = randomUUID();
+      codes.set(code, { sub: `sub-${person}`, preferred_username: person, sid: randomUUID(), auth_time: Math.floor(Date.now() / 1000), nonce: url.searchParams.get('nonce') });
+      const back = new URL(url.searchParams.get('redirect_uri'));
+      back.searchParams.set('code', code);
+      back.searchParams.set('state', url.searchParams.get('state'));
+      return res.writeHead(302, { Location: back.href }).end();
     }
     if (url.pathname === '/authorize') {
       res.setHeader('Content-Type', 'text/plain');
