@@ -71,8 +71,8 @@ test('a restored KyIdentity leaves this browser its keys', async ({ page, reques
   };
   const conversation = page.getByRole('region', { name: 'Conversation' });
   const stores = () => page.evaluate(async () => (await indexedDB.databases()).map((d) => d.name).filter((n) => n.startsWith('kymessages-crypto-')));
-  const signIn = async (name) => {
-    await fixture('person', { name }, 204);
+  const signIn = async (name, sid = '') => {
+    await fixture('person', { name, sid }, 204);
     await page.goto('/api/sso/kyidentity/login');
   };
   const signedOut = page.getByLabel('Email address');
@@ -88,8 +88,10 @@ test('a restored KyIdentity leaves this browser its keys', async ({ page, reques
     if (await openList.count()) await openList.first().click();
     await page.getByRole('complementary', { name: 'Workspace and conversations' }).locator('.chat-room-btn', { hasText: name }).first().click();
   };
+  /** The logout for one earlier sign-in of Alice comes again, now for another cause. */
+  const lateLogout = (sid) => fixture('logout', { name: alice, claims: JSON.stringify({ ky_reason: 'sign_in_again', sid }) }, 200);
   try {
-    await signIn(alice);
+    await signIn(alice, `first-${engine}`);
     await newIdentity(page);
     let refused = 0;
     await page.route('**/api/v1/keys/backup', (route) => {
@@ -116,14 +118,37 @@ test('a restored KyIdentity leaves this browser its keys', async ({ page, reques
     await expect(conversation.getByText(text, { exact: true })).toBeVisible({ timeout: 15_000 });
     expect(await stores()).toEqual(kept);
 
+    // She has signed in again: what is said later about the sign-in before no longer reaches this browser.
+    await lateLogout(`first-${engine}`);
+    await page.reload();
+    await openRoom(room);
+    await expect(conversation.getByText(text, { exact: true })).toBeVisible({ timeout: 15_000 });
+    expect(await stores()).toEqual(kept);
+
     // Somebody else who signs in here gets none of it.
     await logout({ ky_restored: true });
     expect(await stores()).toEqual(kept);
     await signIn(bob);
     await expect(page.getByRole('button', { name: /^Yes, set up/ })).toBeVisible({ timeout: 15_000 });
     await expect.poll(stores).not.toContain(kept[0]);
+    await lateLogout(`first-${engine}`);
+    await page.reload();
+    await expect(page.getByRole('button', { name: /^Yes, set up/ })).toBeVisible({ timeout: 15_000 });
+    expect(await stores()).not.toContain(kept[0]);
 
-    // The same logout for any other cause still deletes.
+    // A sign-in that was only started doesn't count: the later logout still deletes.
+    await signIn(alice, `third-${engine}`);
+    await expect.poll(stores, { timeout: 15_000 }).toContain(kept[0]);
+    await logout({ ky_restored: true });
+    expect(await stores()).toContain(kept[0]);
+    await signIn('');
+    await expect(page.getByText('KyIdentity fixture:')).toBeVisible();
+    await lateLogout(`third-${engine}`);
+    await page.goto('/');
+    await expect(signedOut).toBeVisible({ timeout: 15_000 });
+    await expect.poll(stores).not.toContain(kept[0]);
+
+    // The same logout for any other cause deletes at once.
     await signIn(alice);
     await expect.poll(stores, { timeout: 15_000 }).toContain(kept[0]);
     await logout({});

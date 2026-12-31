@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"regexp"
 	"strings"
 	"testing"
@@ -229,6 +230,154 @@ func TestOnlyAKyIdentityRestoreKeepsTheBrowsersData(t *testing.T) {
 				expect("and with it once more", meEnded, c.app)
 			})
 		}
+	}
+}
+
+// A restore ended a sign-in, and its logout comes again without ky_restored. The browser deletes then,
+// unless the same person has completed a new sign-in in it since: what ends that one still deletes.
+func TestALogoutAfterARestoreAndANewSignIn(t *testing.T) {
+	t.Parallel()
+	type claims = map[string]any
+	type rig struct {
+		*suspendEnv
+		web *http.Cookie // of the sign-in that the restore ended
+	}
+	start := func(t *testing.T, e rig) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/sso/kyidentity/login", nil)
+		req.AddCookie(e.web)
+		rec := httptest.NewRecorder()
+		e.srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusFound {
+			t.Fatalf("login = %d %s", rec.Code, rec.Body)
+		}
+		with := httptest.NewRecorder() // the browser sends its old cookie with the callback too
+		with.Header().Set("Location", rec.Header().Get("Location"))
+		for _, c := range append(rec.Result().Cookies(), e.web) {
+			http.SetCookie(with, c)
+		}
+		with.WriteHeader(rec.Code)
+		return with
+	}
+	signIn := func(t *testing.T, e rig, sub, name string) *http.Cookie {
+		t.Helper()
+		rec := e.idp.completeSignIn(e.srv, start(t, e), claims{"sub": sub, "preferred_username": name, "org_id": suspendOrg, "sid": "sid-new", "iat": time.Now().Unix() + 5})
+		c := sessionCookie(rec)
+		if c == nil {
+			t.Fatalf("the sign-in = %d %s", rec.Code, rec.Body)
+		}
+		return c
+	}
+	again := func(t *testing.T, e rig) *http.Cookie { return signIn(t, e, e.user.SSOSubject, e.user.Username) }
+	logout := func(t *testing.T, e rig, sid any, more claims) {
+		t.Helper()
+		all := claims{"sub": e.user.SSOSubject, "org_id": suspendOrg, "sid": sid}
+		maps.Copy(all, more)
+		if rec := e.idp.logout(e.srv, e.idp.logoutToken(t, all, nil)); rec.Code != http.StatusOK {
+			t.Fatalf("logout = %d %s", rec.Code, rec.Body)
+		}
+	}
+	late := func(t *testing.T, e rig) {
+		t.Helper()
+		for _, reason := range []string{"sign_in_again", "access_revoked"} {
+			logout(t, e, "sid-web", claims{"ky_reason": reason})
+		}
+	}
+	live := func(t *testing.T, e rig, c *http.Cookie, priorEnded bool) {
+		t.Helper()
+		if got := cookieMe(t, e.srv, c); !strings.Contains(got, `"authenticated":true`) || strings.Contains(got, `"prior_ended":true`) != priorEnded {
+			t.Errorf("the new sign-in: me = %s, want prior_ended %v", got, priorEnded)
+		}
+	}
+	ended := func(t *testing.T, e rig, c *http.Cookie) {
+		t.Helper()
+		if got := cookieMe(t, e.srv, c); got != meEnded {
+			t.Errorf("me = %s, want %s", got, meEnded)
+		}
+	}
+	everybodyEnds := map[string]func(*testing.T, rig){
+		"a password change, each sign-in named": func(t *testing.T, e rig) {
+			late(t, e)
+			logout(t, e, "sid-new", claims{"ky_reason": "sign_in_again"})
+		},
+		"a password change, only the person named": func(t *testing.T, e rig) { logout(t, e, nil, claims{"ky_reason": "sign_in_again"}) },
+		"the person's access is over":              func(t *testing.T, e rig) { logout(t, e, nil, claims{"ky_reason": "access_revoked"}) },
+		"the directory ends the person": func(t *testing.T, e rig) {
+			directoryUpdate(t, e.srv, directoryRoute, testMultiTenantHMAC, e.user.SSOSubject, e.user.Username, suspendOrg, "user", false, "", 1)
+		},
+		"an administrator here ends the sessions": func(t *testing.T, e rig) {
+			if err := e.st.Sessions().DeleteUserSessions(context.Background(), e.user.ID); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	tests := map[string]func(*testing.T, rig){
+		"the same person signed in again": func(t *testing.T, e rig) {
+			c := again(t, e)
+			late(t, e)
+			live(t, e, c, false)
+		},
+		"the logout came first": func(t *testing.T, e rig) {
+			late(t, e)
+			ended(t, e, e.web)
+			live(t, e, again(t, e), true)
+		},
+		// The page deletes what another person left (web/browser/sso.spec.mjs).
+		"another person signed in": func(t *testing.T, e rig) {
+			c := signIn(t, e, "sub-bob", "bob")
+			late(t, e)
+			live(t, e, c, false)
+			if got := cookieMe(t, e.srv, c); !strings.Contains(got, `"username":"bob"`) {
+				t.Errorf("me = %s, want bob", got)
+			}
+			ended(t, e, e.web)
+		},
+		"a sign-in was only started": func(t *testing.T, e rig) {
+			start(t, e)
+			late(t, e)
+			ended(t, e, e.web)
+			live(t, e, again(t, e), true)
+		},
+		"a sign-in was refused": func(t *testing.T, e rig) {
+			rec := start(t, e)
+			for _, answer := range []string{"error=access_denied", "code=unknown"} {
+				u, err := url.Parse(rec.Header().Get("Location"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req := httptest.NewRequest(http.MethodGet, "/api/sso/kyidentity/callback?"+answer+"&state="+url.QueryEscape(u.Query().Get("state")), nil)
+				for _, c := range rec.Result().Cookies() {
+					req.AddCookie(c)
+				}
+				back := httptest.NewRecorder()
+				e.srv.ServeHTTP(back, req)
+				if c := sessionCookie(back); c != nil {
+					t.Fatalf("%s signed in: %d", answer, back.Code)
+				}
+			}
+			late(t, e)
+			ended(t, e, e.web)
+		},
+	}
+	for name, end := range everybodyEnds {
+		tests["signed in again, then "+name] = func(t *testing.T, e rig) {
+			c := again(t, e)
+			live(t, e, c, false)
+			end(t, e)
+			ended(t, e, c)
+		}
+	}
+	for name, run := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := rig{suspendEnv: newSuspendEnv(t)}
+			e.web = newBrowserSession(t, e.st, e.idp.issuer, e.user, "sid-web", time.Hour)
+			logout(t, e, "sid-web", claims{"ky_reason": "sign_in_again", "ky_restored": true})
+			if got := cookieMe(t, e.srv, e.web); got != meExpired {
+				t.Fatalf("after the restore: me = %s", got)
+			}
+			run(t, e)
+		})
 	}
 }
 

@@ -35,6 +35,7 @@ let idp;
 if (mode === 'suite') {
   Object.assign(env, { KY_KYIDENTITY_ISSUER: issuer, KY_KYIDENTITY_CLIENT_ID: 'browser', KY_KYIDENTITY_SECRET: 'browser-fixture-secret' });
   let domainMode = 'configured';
+  let sid = ''; // of the next sign-in; none given: random
   let person = ''; // who is signed in there; nobody: /authorize only shows its login hint
   const codes = new Map();
   const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -51,6 +52,7 @@ if (mode === 'suite') {
     }
     if (req.method === 'POST' && url.pathname === '/fixture/person') {
       person = url.searchParams.get('name');
+      sid = url.searchParams.get('sid') ?? '';
       return res.writeHead(204).end();
     }
     // Ends every sign-in of a person, as KyIdentity does: ?name=, and the token's other claims as JSON.
@@ -81,7 +83,7 @@ if (mode === 'suite') {
     }
     if (url.pathname === '/authorize' && person) {
       const code = randomUUID();
-      codes.set(code, { sub: `sub-${person}`, preferred_username: person, sid: randomUUID(), auth_time: Math.floor(Date.now() / 1000), nonce: url.searchParams.get('nonce') });
+      codes.set(code, { sub: `sub-${person}`, preferred_username: person, sid: sid || randomUUID(), auth_time: Math.floor(Date.now() / 1000), nonce: url.searchParams.get('nonce') });
       const back = new URL(url.searchParams.get('redirect_uri'));
       back.searchParams.set('code', code);
       back.searchParams.set('state', url.searchParams.get('state'));
