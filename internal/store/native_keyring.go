@@ -185,10 +185,11 @@ type sessionEnd string
 
 const (
 	endRevoked     sessionEnd = "revoked"
-	endSignInAgain sessionEnd = "event"   // a new password, role or second factor, or KyIdentity's logout
-	endTime        sessionEnd = "time"    // it ran out
-	endOrg         sessionEnd = "org"     // the org or the person is paused
-	endRenewed     sessionEnd = "renewed" // the same browser got a new session in its place
+	endSignInAgain sessionEnd = "event"    // a new password, role or second factor, or KyIdentity's logout
+	endTime        sessionEnd = "time"     // it ran out
+	endOrg         sessionEnd = "org"      // the org or the person is paused
+	endRenewed     sessionEnd = "renewed"  // the same browser got a new session in its place
+	endRestored    sessionEnd = "restored" // KyIdentity was restored from a backup; servers before it read "not known"
 )
 
 // signInAgainIf is the end of a person's sessions by an event: revoked, unless their app may keep its data.
@@ -217,10 +218,14 @@ func recordSessionEndsTx(ctx context.Context, st *SQLStore, tx *sql.Tx, now time
 		return err
 	}
 	onConflict, flag := tombstoneConflict(end)
+	endedBy := "'" + string(end) + "'"
+	if end == endRestored { // the browser has yet to delete what an earlier end told it to
+		endedBy = `CASE WHEN prior_ended = 1 THEN 'event' ELSE 'restored' END`
+	}
 	_, err := tx.ExecContext(ctx, st.rebind(fmt.Sprintf(`
 INSERT INTO session_revocations (token_hash, revoked_at, expires_at, expired, user_id, sso_sid, ended_by)
-SELECT token_hash, ?, ?, %d, user_id, sso_sid, '%s' FROM sessions WHERE %s
-ON CONFLICT (token_hash) %s`, flag, end, predicate, onConflict)), append([]any{now.Unix(), now.Add(RevocationTombstoneTTL).Unix()}, args...)...)
+SELECT token_hash, ?, ?, %d, user_id, sso_sid, %s FROM sessions WHERE %s
+ON CONFLICT (token_hash) %s`, flag, endedBy, predicate, onConflict)), append([]any{now.Unix(), now.Add(RevocationTombstoneTTL).Unix()}, args...)...)
 	return err
 }
 
@@ -259,6 +264,10 @@ func strengthenTombstonesTx(ctx context.Context, st *SQLStore, tx *sql.Tx, userI
 		// The browser hears of it for EndReasonTTL from now.
 		q = `UPDATE session_revocations SET ended_by = ?, revoked_at = ?, expires_at = ? WHERE expired = 1 AND ended_by <> 'event' AND user_id = ?`
 		args = []any{string(end), now.UTC().Unix(), now.UTC().Add(RevocationTombstoneTTL).Unix(), userID}
+	case endRestored:
+		// How they ended stays; an app only hears of it for as long as after any other logout.
+		q = `UPDATE session_revocations SET expires_at = ? WHERE expired = 1 AND ended_by <> 'event' AND user_id = ?`
+		args = []any{now.UTC().Add(RevocationTombstoneTTL).Unix(), userID}
 	default:
 		return nil
 	}
@@ -466,7 +475,7 @@ func (s *sessionStore) endReason(ctx context.Context, q interface {
 		return SessionEnded, nil
 	case end == endRenewed && now.Unix()-at < int64(renewedFor/time.Second):
 		return SessionRenewed, nil
-	case end == endTime || end == endOrg || end == endRenewed:
+	case end == endTime || end == endOrg || end == endRestored || end == endRenewed:
 		return SessionRanOut, nil
 	}
 	return "", nil

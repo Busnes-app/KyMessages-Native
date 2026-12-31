@@ -3,8 +3,11 @@ package api_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"regexp"
 	"strings"
 	"testing"
@@ -14,6 +17,7 @@ import (
 	"github.com/Busnes-app/ky_server_base/internal/auth"
 	"github.com/Busnes-app/ky_server_base/internal/crypto"
 	"github.com/Busnes-app/ky_server_base/internal/store"
+	"github.com/coder/websocket"
 	"github.com/google/uuid"
 )
 
@@ -60,6 +64,7 @@ const (
 func TestMeTellsABrowserHowItsSessionEnded(t *testing.T) {
 	t.Parallel()
 	const ranOut, cleaned, orgPause, signInAgain, signedOut, otherSignedOut = "ran out", "cleaned up", "org paused", "sign in again", "signed out", "another session signed out"
+	const restored = "KyIdentity restored"
 	const revoked, chatSignOut, role = "revoked", "signed out in Chat", "another role"
 	for name, c := range map[string]struct {
 		steps []string
@@ -84,6 +89,21 @@ func TestMeTellsABrowserHowItsSessionEnded(t *testing.T) {
 		"sign in again, org paused":     {[]string{signInAgain, orgPause}, meEnded, "401 session_expired"},
 		"signed out, then org paused":   {[]string{signedOut, orgPause}, meEnded, "401 session_revoked"},
 		"signed out, then another role": {[]string{signedOut, role}, meEnded, "401 session_revoked"},
+		"restored":                      {[]string{restored}, meExpired, "401 session_expired"},
+		"restored, sent again":          {[]string{restored, restored}, meExpired, "401 session_expired"},
+		"ran out, then restored":        {[]string{ranOut, cleaned, restored}, meExpired, "401 session_expired"},
+		"not cleaned, then restored":    {[]string{ranOut, restored}, meExpired, "401 session_expired"},
+		"org paused, then restored":     {[]string{orgPause, restored}, meExpired, "401 session_expired"},
+		"restored, then sign in again":  {[]string{restored, signInAgain}, meEnded, "401 session_expired"},
+		"restored, then another role":   {[]string{restored, role}, meEnded, "401 session_expired"},
+		"restored, then signed out":     {[]string{restored, signedOut}, meEnded, "401 session_revoked"},
+		"restored, then revoked":        {[]string{restored, revoked}, meEnded, "401 session_revoked"},
+		"restored, another signed out":  {[]string{restored, otherSignedOut}, meExpired, "401 session_expired"},
+		"sign in again, then restored":  {[]string{signInAgain, restored}, meEnded, "401 session_expired"},
+		"another role, then restored":   {[]string{role, restored}, meEnded, "401 session_expired"},
+		"signed out, then restored":     {[]string{signedOut, restored}, meEnded, "401 session_revoked"},
+		"signed out in Chat, restored":  {[]string{chatSignOut, restored}, meEnded, "401 session_revoked"},
+		"revoked, then restored":        {[]string{revoked, restored}, meEnded, "401 session_revoked"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -122,6 +142,8 @@ func TestMeTellsABrowserHowItsSessionEnded(t *testing.T) {
 						claims["ky_reason"] = "org_not_active"
 					case signInAgain:
 						claims["ky_reason"] = "sign_in_again"
+					case restored:
+						claims["ky_reason"], claims["ky_restored"] = "sign_in_again", true
 					case otherSignedOut:
 						claims["sid"] = "sid-other"
 					}
@@ -143,6 +165,252 @@ func TestMeTellsABrowserHowItsSessionEnded(t *testing.T) {
 			}
 			if got := strings.TrimSpace(doBearerJSON(t, e.srv, http.MethodGet, "/api/auth/me", phone, nil, nil).Body.String()); got != meUnknown {
 				t.Errorf("me by bearer token = %s, want no reason", got)
+			}
+		})
+	}
+}
+
+// Only ky_restored: true beside sign_in_again keeps the browser's data; anything else in its place is
+// ignored and spoils nothing. It works for a logout that names the session and for one that names only
+// the person, and the same logout without it, which can follow, still makes the browser delete.
+func TestOnlyAKyIdentityRestoreKeepsTheBrowsersData(t *testing.T) {
+	t.Parallel()
+	type claims = map[string]any
+	for name, c := range map[string]struct {
+		claims claims
+		want   string
+		app    string
+	}{
+		"true":                       {claims{"ky_reason": "sign_in_again", "ky_restored": true}, meExpired, "401 session_expired"},
+		"false":                      {claims{"ky_reason": "sign_in_again", "ky_restored": false}, meEnded, "401 session_expired"},
+		"a string":                   {claims{"ky_reason": "sign_in_again", "ky_restored": "true"}, meEnded, "401 session_expired"},
+		"a number":                   {claims{"ky_reason": "sign_in_again", "ky_restored": 1}, meEnded, "401 session_expired"},
+		"null":                       {claims{"ky_reason": "sign_in_again", "ky_restored": json.RawMessage("null")}, meEnded, "401 session_expired"},
+		"a list":                     {claims{"ky_reason": "sign_in_again", "ky_restored": []bool{true}}, meEnded, "401 session_expired"},
+		"an object":                  {claims{"ky_reason": "sign_in_again", "ky_restored": claims{"value": true}}, meEnded, "401 session_expired"},
+		"another spelling":           {claims{"ky_reason": "sign_in_again", "KY_RESTORED": true}, meEnded, "401 session_expired"},
+		"true, without a reason":     {claims{"ky_restored": true}, meEnded, "401 session_revoked"},
+		"true, with another reason":  {claims{"ky_reason": "something_new", "ky_restored": true}, meEnded, "401 session_revoked"},
+		"true, caused by the org":    {claims{"ky_reason": "org_not_active", "ky_restored": true}, meExpired, "401 session_expired"},
+		"true, in the logout event":  {claims{"ky_reason": "sign_in_again", "events": claims{"http://schemas.openid.net/event/backchannel-logout": claims{"ky_restored": true}}}, meEnded, "401 session_expired"},
+		"true, reason in upper case": {claims{"ky_reason": "SIGN_IN_AGAIN", "ky_restored": true}, meEnded, "401 session_revoked"},
+	} {
+		for _, sid := range []any{"sid-web", nil} {
+			t.Run(fmt.Sprintf("%s, sid %v", name, sid), func(t *testing.T) {
+				t.Parallel()
+				e := newSuspendEnv(t)
+				web := newBrowserSession(t, e.st, e.idp.issuer, e.user, "sid-web", time.Hour)
+				other := newBrowserSession(t, e.st, e.idp.issuer, e.user, "sid-other", time.Hour)
+				phone := newBrowserSession(t, e.st, e.idp.issuer, e.user, "sid-web", time.Hour).Value // by bearer token
+				logout := func(more claims) {
+					t.Helper()
+					all := claims{"sub": e.user.SSOSubject, "org_id": suspendOrg, "sid": sid}
+					maps.Copy(all, more)
+					if rec := e.idp.logout(e.srv, e.idp.logoutToken(t, all, nil)); rec.Code != http.StatusOK {
+						t.Fatalf("logout = %d %s", rec.Code, rec.Body)
+					}
+				}
+				expect := func(step, me, app string) {
+					t.Helper()
+					if got := cookieMe(t, e.srv, web); got != me {
+						t.Errorf("%s: me = %s, want %s", step, got, me)
+					}
+					if got := strings.TrimSpace(requestAnswer(doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", phone, nil, nil))); got != app {
+						t.Errorf("%s: by bearer token: %s, want %s", step, got, app)
+					}
+				}
+				logout(c.claims)
+				expect("the logout", c.want, c.app)
+				if live := strings.Contains(cookieMe(t, e.srv, other), `"authenticated":true`); live != (sid != nil) {
+					t.Errorf("the person's other session is live: %v", live)
+				}
+				logout(claims{"ky_reason": "sign_in_again"})
+				expect("sent again without it", meEnded, c.app)
+				logout(claims{"ky_reason": "sign_in_again", "ky_restored": true})
+				expect("and with it once more", meEnded, c.app)
+			})
+		}
+	}
+}
+
+// A restore ended a sign-in, and its logout comes again without ky_restored. The browser deletes then,
+// unless the same person has completed a new sign-in in it since: what ends that one still deletes.
+func TestALogoutAfterARestoreAndANewSignIn(t *testing.T) {
+	t.Parallel()
+	type claims = map[string]any
+	type rig struct {
+		*suspendEnv
+		web *http.Cookie // of the sign-in that the restore ended
+	}
+	start := func(t *testing.T, e rig) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/sso/kyidentity/login", nil)
+		req.AddCookie(e.web)
+		rec := httptest.NewRecorder()
+		e.srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusFound {
+			t.Fatalf("login = %d %s", rec.Code, rec.Body)
+		}
+		with := httptest.NewRecorder() // the browser sends its old cookie with the callback too
+		with.Header().Set("Location", rec.Header().Get("Location"))
+		for _, c := range append(rec.Result().Cookies(), e.web) {
+			http.SetCookie(with, c)
+		}
+		with.WriteHeader(rec.Code)
+		return with
+	}
+	signIn := func(t *testing.T, e rig, sub, name string) *http.Cookie {
+		t.Helper()
+		rec := e.idp.completeSignIn(e.srv, start(t, e), claims{"sub": sub, "preferred_username": name, "org_id": suspendOrg, "sid": "sid-new", "iat": time.Now().Unix() + 5})
+		c := sessionCookie(rec)
+		if c == nil {
+			t.Fatalf("the sign-in = %d %s", rec.Code, rec.Body)
+		}
+		return c
+	}
+	again := func(t *testing.T, e rig) *http.Cookie { return signIn(t, e, e.user.SSOSubject, e.user.Username) }
+	logout := func(t *testing.T, e rig, sid any, more claims) {
+		t.Helper()
+		all := claims{"sub": e.user.SSOSubject, "org_id": suspendOrg, "sid": sid}
+		maps.Copy(all, more)
+		if rec := e.idp.logout(e.srv, e.idp.logoutToken(t, all, nil)); rec.Code != http.StatusOK {
+			t.Fatalf("logout = %d %s", rec.Code, rec.Body)
+		}
+	}
+	late := func(t *testing.T, e rig) {
+		t.Helper()
+		for _, reason := range []string{"sign_in_again", "access_revoked"} {
+			logout(t, e, "sid-web", claims{"ky_reason": reason})
+		}
+	}
+	live := func(t *testing.T, e rig, c *http.Cookie, priorEnded bool) {
+		t.Helper()
+		if got := cookieMe(t, e.srv, c); !strings.Contains(got, `"authenticated":true`) || strings.Contains(got, `"prior_ended":true`) != priorEnded {
+			t.Errorf("the new sign-in: me = %s, want prior_ended %v", got, priorEnded)
+		}
+	}
+	ended := func(t *testing.T, e rig, c *http.Cookie) {
+		t.Helper()
+		if got := cookieMe(t, e.srv, c); got != meEnded {
+			t.Errorf("me = %s, want %s", got, meEnded)
+		}
+	}
+	everybodyEnds := map[string]func(*testing.T, rig){
+		"a password change, each sign-in named": func(t *testing.T, e rig) {
+			late(t, e)
+			logout(t, e, "sid-new", claims{"ky_reason": "sign_in_again"})
+		},
+		"a password change, only the person named": func(t *testing.T, e rig) { logout(t, e, nil, claims{"ky_reason": "sign_in_again"}) },
+		"the person's access is over":              func(t *testing.T, e rig) { logout(t, e, nil, claims{"ky_reason": "access_revoked"}) },
+		"the directory ends the person": func(t *testing.T, e rig) {
+			directoryUpdate(t, e.srv, directoryRoute, testMultiTenantHMAC, e.user.SSOSubject, e.user.Username, suspendOrg, "user", false, "", 1)
+		},
+		"an administrator here ends the sessions": func(t *testing.T, e rig) {
+			if err := e.st.Sessions().DeleteUserSessions(context.Background(), e.user.ID); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	tests := map[string]func(*testing.T, rig){
+		"the same person signed in again": func(t *testing.T, e rig) {
+			c := again(t, e)
+			late(t, e)
+			live(t, e, c, false)
+		},
+		"the logout came first": func(t *testing.T, e rig) {
+			late(t, e)
+			ended(t, e, e.web)
+			live(t, e, again(t, e), true)
+		},
+		// The page deletes what another person left (web/browser/sso.spec.mjs).
+		"another person signed in": func(t *testing.T, e rig) {
+			c := signIn(t, e, "sub-bob", "bob")
+			late(t, e)
+			live(t, e, c, false)
+			if got := cookieMe(t, e.srv, c); !strings.Contains(got, `"username":"bob"`) {
+				t.Errorf("me = %s, want bob", got)
+			}
+			ended(t, e, e.web)
+		},
+		"a sign-in was only started": func(t *testing.T, e rig) {
+			start(t, e)
+			late(t, e)
+			ended(t, e, e.web)
+			live(t, e, again(t, e), true)
+		},
+		"a sign-in was refused": func(t *testing.T, e rig) {
+			rec := start(t, e)
+			for _, answer := range []string{"error=access_denied", "code=unknown"} {
+				u, err := url.Parse(rec.Header().Get("Location"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req := httptest.NewRequest(http.MethodGet, "/api/sso/kyidentity/callback?"+answer+"&state="+url.QueryEscape(u.Query().Get("state")), nil)
+				for _, c := range rec.Result().Cookies() {
+					req.AddCookie(c)
+				}
+				back := httptest.NewRecorder()
+				e.srv.ServeHTTP(back, req)
+				if c := sessionCookie(back); c != nil {
+					t.Fatalf("%s signed in: %d", answer, back.Code)
+				}
+			}
+			late(t, e)
+			ended(t, e, e.web)
+		},
+	}
+	for name, end := range everybodyEnds {
+		tests["signed in again, then "+name] = func(t *testing.T, e rig) {
+			c := again(t, e)
+			live(t, e, c, false)
+			end(t, e)
+			ended(t, e, c)
+		}
+	}
+	for name, run := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := rig{suspendEnv: newSuspendEnv(t)}
+			e.web = newBrowserSession(t, e.st, e.idp.issuer, e.user, "sid-web", time.Hour)
+			logout(t, e, "sid-web", claims{"ky_reason": "sign_in_again", "ky_restored": true})
+			if got := cookieMe(t, e.srv, e.web); got != meExpired {
+				t.Fatalf("after the restore: me = %s", got)
+			}
+			run(t, e)
+		})
+	}
+}
+
+// After a restore a browser's socket just closes, like an app's: on auth.revoked it would delete its
+// data without asking how the session ended.
+func TestARestoreClosesSocketsWithoutARevocation(t *testing.T) {
+	t.Parallel()
+	for _, sid := range []any{"sid-1", nil} {
+		t.Run(fmt.Sprint("sid ", sid), func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			e := newSuspendEnv(t)
+			ts := httptest.NewServer(e.srv)
+			defer ts.Close()
+			web := newBrowserSession(t, e.st, e.idp.issuer, e.user, "sid-1", time.Hour)
+			var sockets []*websocket.Conn
+			for _, h := range []http.Header{
+				{"Cookie": {web.String()}, "Origin": {e.cfg.Server.AppURL}},
+				{"Authorization": {"Bearer " + e.appSession(t, "sid-1")}},
+			} {
+				ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(ts.URL, "http")+"/api/v1/ws", &websocket.DialOptions{HTTPHeader: h})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer ws.CloseNow()
+				sockets = append(sockets, ws)
+			}
+			claims := map[string]any{"sub": e.user.SSOSubject, "org_id": suspendOrg, "sid": sid, "ky_reason": "sign_in_again", "ky_restored": true}
+			if rec := e.idp.logout(e.srv, e.idp.logoutToken(t, claims, nil)); rec.Code != http.StatusOK {
+				t.Fatalf("logout = %d %s", rec.Code, rec.Body)
+			}
+			for _, ws := range sockets {
+				expectExpiredClose(t, ws)
 			}
 		})
 	}

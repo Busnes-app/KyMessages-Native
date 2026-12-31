@@ -38,6 +38,10 @@ type LogoutClaims struct {
 	// Reason says why KyIdentity ended the session. Absent, or any other than the two above: revoked.
 	// Such a logout can follow one with a reason for the same sid (a new jti).
 	Reason string `json:"ky_reason"`
+	// Restored is ky_restored: KyIdentity was restored from a backup, and nothing else has ended this
+	// sign-in, so a browser keeps its data too. Only the JSON value true together with
+	// LogoutSignInAgain counts; anything else is ignored and never spoils the token.
+	Restored bool `json:"-"`
 }
 
 // LogoutMarker is what a sid that names no session asks for. A real KyIdentity sid is 64 hex digits.
@@ -222,5 +226,6 @@ func (k *KyIdentityClient) VerifyLogout(ctx context.Context, raw string, arrived
 			return nil, errors.New("unexpected organization claim")
 		}
 	}
+	claims.Restored = claims.Reason == LogoutSignInAgain && string(fields["ky_restored"]) == "true"
 	return &claims, nil
 }
